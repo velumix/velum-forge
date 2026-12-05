@@ -108,7 +108,7 @@ def _run_qa_cli(
             cmd.append("-SnapshotIteration")
         if user_addons:
             cmd.append("-UserAddons")
-        return subprocess.call(cmd, cwd=str(REPO_ROOT))
+        return subprocess.call(cmd, cwd=str(REPO_ROOT), creationflags=windows_creationflags())
 
     # Cross-platform macOS / Linux path: run Blender QA pipeline + compose_sheet.py + optional snapshot
     blender_exe = find_blender_exe() or "blender"
@@ -147,7 +147,7 @@ def _run_qa_cli(
     if (asset_dir / "asset_spec.json").is_file():
         b_cmd.extend(["--spec", str(asset_dir / "asset_spec.json")])
 
-    rc = subprocess.call(b_cmd, cwd=str(REPO_ROOT), env=safe_env)
+    rc = subprocess.call(b_cmd, cwd=str(REPO_ROOT), env=safe_env, creationflags=windows_creationflags())
     if rc != 0:
         return rc
 
@@ -211,7 +211,56 @@ def _parse_rubric_kv(items: list[str]) -> dict[str, float]:
     return out
 
 
+def _split_script_argv(argv: list[str] | None) -> tuple[list[str] | None, list[str]]:
+    """Split CLI flags from trailing `-- <extra_args...>` for `vforge bake` and `vforge run`."""
+    if argv is None:
+        raw = sys.argv[1:]
+        use_sys = True
+    else:
+        raw = list(argv)
+        use_sys = False
+    if "--" in raw and raw and raw[0] in ("bake", "run"):
+        idx = raw.index("--")
+        return raw[:idx], raw[idx + 1 :]
+    return (None if use_sys else raw), []
+
+
+def _run_safe_blender_script(
+    script: str,
+    *,
+    blend_file: str | None = None,
+    threads: int | None = None,
+    device: str = "auto",
+    cooldown: float = 1.0,
+    tile_size: int = 512,
+    no_lock: bool = False,
+    user_addons: bool = False,
+    extra_script_args: list[str] | None = None,
+) -> int:
+    blender_exe = find_blender_exe()
+    if not blender_exe:
+        print("ERROR: Blender 5.2+ executable not found.", file=sys.stderr)
+        return 1
+    cmd = build_safe_blender_bake_cmd(
+        blender_exe,
+        script,
+        blend_file=blend_file,
+        threads=threads,
+        user_addons=user_addons,
+        extra_script_args=extra_script_args or None,
+    )
+    env = build_safe_cycles_env(
+        threads=threads,
+        device=device,
+        cooldown=cooldown,
+        tile_size=tile_size,
+    )
+    with gpu_bake_lock(enabled=not no_lock, label=Path(script).parent.name):
+        return subprocess.call(cmd, env=env, creationflags=windows_creationflags())
+
+
 def main(argv: list[str] | None = None) -> int:
+    parse_argv, extra_script_args = _split_script_argv(argv)
     parser = argparse.ArgumentParser(
         prog="vforge",
         description="Velum Forge — Perspective & Ortho Reference 3D CAD, Cycles PBR Baking, Optional Rating Reviews & Studio",
@@ -332,7 +381,8 @@ def main(argv: list[str] | None = None) -> int:
     p_qa.add_argument("--fast", action="store_true")
 
     p_bake = sub.add_parser("bake", help="Run hardware-safe headless Blender 5.2+ 2K Cycles PBR bake + variants + LODs script")
-    p_bake.add_argument("script", help="Path to bake_lod_variants.py")
+    p_bake.add_argument("script", help="Path to bake_lod_variants.py (pass script args after `--`)")
+    p_bake.add_argument("--blend", default=None, help="Optional .blend file to open before running the script")
     p_bake.add_argument("--threads", type=int, default=None, help="Cap Blender/OIDN CPU threads (default: safe <= 8)")
     p_bake.add_argument("--device", default="auto", choices=["auto", "gpu", "optix", "cuda", "hip", "oneapi", "metal", "cpu"], help="Cycles compute device (default: auto GPU-only)")
     p_bake.add_argument("--cooldown", type=float, default=1.0, help="Seconds to pause between heavy Cycles passes (default: 1.0)")
@@ -340,11 +390,21 @@ def main(argv: list[str] | None = None) -> int:
     p_bake.add_argument("--no-lock", action="store_true", help="Bypass the sequential cross-process GPU bake lock")
     p_bake.add_argument("--user-addons", action="store_true", help="Load user Blender add-ons instead of --factory-startup")
 
+    p_run = sub.add_parser("run", help="Run ANY custom/close-up headless Blender script with full GPU-only & thermal guardrails")
+    p_run.add_argument("script", help="Path to Python script for Blender (pass script args after `--`)")
+    p_run.add_argument("--blend", default=None, help="Optional .blend file to open before running the script")
+    p_run.add_argument("--threads", type=int, default=None, help="Cap Blender/OIDN CPU threads (default: safe <= 8)")
+    p_run.add_argument("--device", default="auto", choices=["auto", "gpu", "optix", "cuda", "hip", "oneapi", "metal", "cpu"], help="Cycles compute device (default: auto GPU-only)")
+    p_run.add_argument("--cooldown", type=float, default=1.0, help="Seconds to pause between Cycles render/bake passes (default: 1.0)")
+    p_run.add_argument("--tile-size", type=int, default=512, help="Cycles tile size in px to prevent power/VRAM spikes (default: 512)")
+    p_run.add_argument("--no-lock", action="store_true", help="Bypass the sequential cross-process GPU lock")
+    p_run.add_argument("--user-addons", action="store_true", help="Load user Blender add-ons instead of --factory-startup")
+
     p_ins = sub.add_parser("inspect", help="Inspect mesh watertightness, Euler number, m/studs size & 20k tri cap")
     p_ins.add_argument("mesh", help="Path to .glb/.stl/.obj/.ply")
     p_ins.add_argument("--json", action="store_true")
 
-    args = parser.parse_args(argv)
+    args = parser.parse_args(parse_argv)
 
     if args.cmd in (None, "studio"):
         port = getattr(args, "port", 8765)
@@ -563,24 +623,30 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     if args.cmd == "bake":
-        blender_exe = find_blender_exe()
-        if not blender_exe:
-            print("ERROR: Blender 5.2+ executable not found.", file=sys.stderr)
-            return 1
-        cmd = build_safe_blender_bake_cmd(
-            blender_exe,
+        return _run_safe_blender_script(
             args.script,
-            threads=args.threads,
-            user_addons=args.user_addons,
-        )
-        env = build_safe_cycles_env(
+            blend_file=args.blend,
             threads=args.threads,
             device=args.device,
             cooldown=args.cooldown,
             tile_size=args.tile_size,
+            no_lock=args.no_lock,
+            user_addons=args.user_addons,
+            extra_script_args=extra_script_args,
         )
-        with gpu_bake_lock(enabled=not args.no_lock, label=Path(args.script).parent.name):
-            return subprocess.call(cmd, env=env, creationflags=windows_creationflags())
+
+    if args.cmd == "run":
+        return _run_safe_blender_script(
+            args.script,
+            blend_file=args.blend,
+            threads=args.threads,
+            device=args.device,
+            cooldown=args.cooldown,
+            tile_size=args.tile_size,
+            no_lock=args.no_lock,
+            user_addons=args.user_addons,
+            extra_script_args=extra_script_args,
+        )
 
     if args.cmd == "inspect":
         py = find_venv_python()

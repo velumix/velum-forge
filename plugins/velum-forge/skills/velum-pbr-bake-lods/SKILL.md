@@ -24,12 +24,13 @@ Procedural Blender nodes (`TexNoise`, `TexVoronoi`, `TexWave`, `Bump`, `Mix`) re
    - Guard `ShaderNodeTexSky`: check `hasattr(sky, "aerosol_density")` (Blender 5.3+) before falling back to `sky.dust_density`.
 5. **Cloud / OneDrive Sync File-Lock Immunity & Crash-Safe Atomic Writes:**
    - Writing Cycles renders or PNG textures directly into a synced folder (`OneDrive`, `Dropbox`) intermittently fails with `OpenImageIO write failed`, and bare copies can corrupt on sudden power loss. Always render/save to `tempfile.gettempdir()` first and copy via `os.fsync()` + atomic `os.replace()` with retry (`vflib.bake.render_still_safe` & `vflib.bake.save_png_8bit`).
-6. **Hardware-Safe Cycles GPU-Only & GPU Denoising (Never Hybrid GPU + All-Core CPU!):**
-   - Never write `for d in prefs.devices: d.use = True` — that enables both GPU and all CPU cores simultaneously! Always call **`vflib.bake.enable_cycles_gpu(sc)`**, which enforces strictly GPU-only (`d.use = (d.type == dev_type)`), GPU denoising (`OPTIX` or `OPENIMAGEDENOISE` with `denoising_use_gpu = True`), capped CPU threads (`FIXED` <= `8`), `512 px` tiling, and `1.0 s` GC + thermal cooldown between heavy passes.
-   - `vforge bake` routes scripts through `engine/blender/safe_bake_runner.py` (intercepting every headless `bpy.ops.object.bake` and `bpy.ops.render.render` call), applies `--factory-startup`, `-t 8`, `OMP`/`TBB`/`OPENBLAS`/`MKL` thread caps, Windows `BELOW_NORMAL_PRIORITY_CLASS`, and a crash-safe sequential cross-process GPU lock so overlapping bakes never spike your GPU/PSU:
+6. **Hardware-Safe Cycles GPU-Only & GPU Denoising (Never Hybrid GPU + All-Core CPU or Raw `blender.exe`!):**
+   - **NEVER invoke raw `blender.exe` / `blender -b` directly for Cycles close-ups, renders, or bakes**, and **NEVER write `for d in prefs.devices: d.use = True`** — that enables both GPU and all CPU cores simultaneously! Always call **`vflib.bake.enable_cycles_gpu(sc)`** + **`vflib.bake.render_still_safe()`** inside scripts, and launch custom/close-up/bake Blender scripts exclusively via `vforge run` or `vforge bake`:
      ```powershell
-     vforge bake <script.py> [--threads 8] [--device auto|gpu|optix|cuda|hip|oneapi|metal|cpu] [--cooldown 1.0] [--tile-size 512] [--no-lock] [--user-addons]
+     vforge run <custom_or_closeup.py> [--blend scene.blend] [--threads 8] [--cooldown 1.0] [-- <extra_args...>]
+     vforge bake <script.py> [--blend scene.blend] [--threads 8] [--device auto|gpu|optix|cuda|hip|oneapi|metal|cpu] [--cooldown 1.0] [--tile-size 512] [--no-lock] [--user-addons] [-- <extra_args...>]
      ```
+   - Both `vforge run` and `vforge bake` route scripts through `engine/blender/safe_bake_runner.py` (intercepting every headless `bpy.ops.object.bake` and `bpy.ops.render.render` call), apply `--factory-startup`, `-t 8`, `OMP`/`TBB`/`OPENBLAS`/`MKL` thread caps, Windows `BELOW_NORMAL_PRIORITY_CLASS`, and the crash-safe sequential cross-process GPU lock (`~/.velum-forge/gpu_bake.lock`).
 7. **Dedicated Per-Set 2K Baking, Isolated Prototype AO & Dual-UV Signage:**
    - Never cramp unrelated facades, patios, furniture, bars, and botanicals onto one UV atlas — group by `vf_asset_set` (`2048x2048` each, `15x–45x` texel density).
    - Enable **`isolate_for_ao=True`** when baking instanced sets (`unique_mesh_reps`) so shadows aren't baked onto one shared prototype and tiled across all copies!

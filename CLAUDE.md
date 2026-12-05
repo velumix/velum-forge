@@ -29,5 +29,7 @@ vforge qa examples/mahi_mahi/build_mahi_mahi.py --profile roblox --forward-axis 
 # 5. Check Blender 5.2+/5.3, sync 5/5 AI skills, and bake dedicated 2K PBR sets + variants + LODs (hardware-safe defaults automatic!)
 vforge doctor
 vforge install-ai
-vforge bake examples/mahi_mahi/bake_lod_variants.py [--threads 8] [--device auto|gpu|optix|cuda|cpu] [--cooldown 1.0] [--tile-size 512] [--no-lock] [--user-addons]
+vforge bake examples/mahi_mahi/bake_lod_variants.py [--blend scene.blend] [--threads 8] [--device auto|gpu|optix|cuda|cpu] [--cooldown 1.0] [--tile-size 512] [--no-lock] [--user-addons] [-- args...]
+vforge run path/to/custom_or_closeup.py [--blend scene.blend] [--threads 8] [--device auto|gpu|optix|cuda|cpu] [--cooldown 1.0] [-- args...]
 ```
+*(Never invoke raw `blender.exe` directly for Cycles renders/bakes — always wrap custom scripts with `vforge run` or `vforge bake`.)*

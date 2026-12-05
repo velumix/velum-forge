@@ -48,7 +48,7 @@ When `review_loop.enabled` is turned ON in `asset_spec.json` (via `--iterate`, `
 4. Fix every defect and **NEVER stop, approve, or proceed to Stage 5 below `10.0 / 10`** — iterate until **`honest_rating == 10.0 / 10`**, `0` unresolved defects, and `0` QA errors/warnings.
 
 ### Step E: Bake Dedicated `2048x2048` Per-Set Cycles GPU PBR Atlases, Build 4 Variants & Generate Instance-Aware `LOD0`–`LOD3`
-Run `vforge bake <bake_lod_variants.py>` (automatically routed through `safe_bake_runner.py` GPU-only guard + `isolate_for_ao=True` + `shared_non_color` cache + Dual-UV `GraphicUV`), then visually inspect:
+Run `vforge bake <bake_lod_variants.py>` (or `vforge run <closeup_or_render.py> --blend <scene.blend> -- <args...>` for custom render scripts — **never** invoke raw `blender.exe` directly!) (automatically routed through `safe_bake_runner.py` GPU-only guard + `isolate_for_ao=True` + `shared_non_color` cache + Dual-UV `GraphicUV`), then visually inspect:
 1. `variants_lineup.png`
 2. `baked_closeup.png`
 3. `lod_comparison_sheet.png` (and ensure `0` `_src` Outliner suffixes remain!)

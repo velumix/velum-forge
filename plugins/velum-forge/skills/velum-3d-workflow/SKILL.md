@@ -76,6 +76,7 @@ Stage 6: Instance-Aware LOD0..LOD3 + TEXTURE_SETS Export (0 `_src`) + Visual Rev
   vforge qa path\to\build_building.py --profile game --high-poly --max-tris 0 --forward-axis +Y --snapshot-iteration
   ```
 - **Always inspect visually** (`read_file`): `renders/qa_contact_material.png`, `renders/qa_contact_diagnostic.png`, `renders/ref_comparison.png`, individual `renders/refcam_*.png` shots, plus Street View / interior / macro joint close-ups. Check zero red backfaces, zero spikes, zero floating/clipping, and zero glossy fill-light discs in glass (`visible_glossy = False`).
+- **Custom Close-Up / Inspection Scripts (`vforge run`):** If rendering extra close-ups from an existing `.blend`, **NEVER invoke raw `blender.exe -b` directly** — always run `vforge run <script.py> --blend <scene.blend> [-- <out_dir>]` so `safe_bake_runner.py` enforces GPU-only Cycles, GPU denoising, `-t 8`, and thermal cooldowns.
 
 ### Stage 4B (OPTIONAL) — Iterative Visual Critic & Strict Always-10/10 Loop (`vforge review`)
 Check `asset_spec.json["review_loop"]["enabled"]` (or whether iterative review was requested).

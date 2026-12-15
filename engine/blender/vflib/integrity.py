@@ -9369,6 +9369,8 @@ def audit_mating_profile_continuity(
     objs,
     *,
     max_outer_step_m: float = 0.0006,
+    max_contour_step_m: float = 0.0012,
+    contour_slices: int = 16,
     max_spine_gap_m: float = 0.00015,
     max_outer_seam_gap_m: float = 0.00015,
     seam_band_m: float = 0.012,
@@ -9384,9 +9386,12 @@ def audit_mating_profile_continuity(
          contact + `2.0 mm` recessed conical inner end-caps via `compute_flush_split_seam_bounds`!).
       2. Outer lateral flank & top-deck height step across the mating seam MUST be `<= max_outer_step_m`
          (default `0.6 mm` — rejects unintended `1.2 mm+` width jumps or jagged overhangs!).
-      3. Continuous top-spine/rail/cornice base across the mating seam MUST NOT have a missing notch/gap
+      3. Multi-height Z cross-section contour envelope (exact triangle-plane slicing across `contour_slices`
+         height bands right beside the seam) MUST match within `<= max_contour_step_m` (default `1.2 mm` —
+         catches lower-bevel / upper-chamfer / underside-skirt contour mismatches even when peak mid-width matches!).
+      4. Continuous top-spine/rail/cornice base across the mating seam MUST NOT have a missing notch/gap
          `> max_spine_gap_m` (default `0.15 mm` — rejects BOTH `0.6 mm` slits AND `5–6 mm` broken rail gaps!).
-      4. Objects tagged `vf_monolithic_shell=True` MUST NOT split their primary hull into `>= 2`
+      5. Objects tagged `vf_monolithic_shell=True` MUST NOT split their primary hull into `>= 2`
          large disconnected stacked slab islands occupying >35% of the same longitudinal span.
     """
     meshes = [
@@ -9486,16 +9491,15 @@ def audit_mating_profile_continuity(
                 mn_p, mx_p = bounds_map[o_pos.name]
                 lat_ax = 0 if best_ax == 1 else 1
 
-                # Find true outer-hull split coordinate using top-half outer vertices (ignoring recessed internal spigots!)
-                z_mid_n = 0.5 * (mn_n.z + mx_n.z)
-                z_mid_p = 0.5 * (mn_p.z + mx_p.z)
+                # Find true outer-hull split coordinate using outer lateral flank vertices (>= 76% of outer half-width),
+                # strictly ignoring recessed internal alignment sleeves & rail spline keys!
                 lat_span_n = mx_n[lat_ax] - mn_n[lat_ax]
                 lat_span_p = mx_p[lat_ax] - mn_p[lat_ax]
                 lat_ctr_n = 0.5 * (mn_n[lat_ax] + mx_n[lat_ax])
                 lat_ctr_p = 0.5 * (mn_p[lat_ax] + mx_p[lat_ax])
 
-                outer_neg_ax = [v[best_ax] for v in vs_neg if abs(v[lat_ax] - lat_ctr_n) >= 0.35 * lat_span_n or v.z >= z_mid_n]
-                outer_pos_ax = [v[best_ax] for v in vs_pos if abs(v[lat_ax] - lat_ctr_p) >= 0.35 * lat_span_p or v.z >= z_mid_p]
+                outer_neg_ax = [v[best_ax] for v in vs_neg if abs(v[lat_ax] - lat_ctr_n) >= 0.38 * lat_span_n]
+                outer_pos_ax = [v[best_ax] for v in vs_pos if abs(v[lat_ax] - lat_ctr_p) >= 0.38 * lat_span_p]
                 if not outer_neg_ax or not outer_pos_ax:
                     continue
                 seam_neg_end = max(outer_neg_ax)
@@ -9556,6 +9560,78 @@ def audit_mating_profile_continuity(
                             f"BROKEN CONTINUOUS SPINE/RAIL [{grp_name}]: '{o_neg.name}' <-> '{o_pos.name}' top rail/spine "
                             f"has a {spine_gap * 1000.0:.2f} mm discontinuity gap across seam (limit {max_spine_gap_m * 1000.0:.2f} mm) — "
                             f"meet both spines at EXACT 0.000 mm with recessed conical end-caps, internal spline key & compute_split_rail_phase_origin!"
+                        )
+
+                # 2c. Exact multi-height cross-section contour matching right beside the mating seam!
+                #     Slices actual mesh triangles against `c_seam ± 1.2 mm` so lower-bevel, upper-chamfer,
+                #     and underside-skirt contour steps are caught even when peak mid-height width matches!
+                z_ov_lo = max(min(v.z for v in band_n), min(v.z for v in band_p)) + 0.0015
+                z_ov_hi = min(top_z_n, top_z_p) - 0.0015
+                if (z_ov_hi - z_ov_lo) >= 0.012 and int(contour_slices) >= 4:
+                    def _slice_contour_at_plane(ob_s, plane_c: float, z_samples: list[float]) -> dict[int, tuple[float, float]]:
+                        bm_s = _world_bmesh(ob_s)
+                        segs: list[tuple[float, float, float, float]] = []
+                        try:
+                            bmesh.ops.triangulate(bm_s, faces=bm_s.faces)
+                            for f in bm_s.faces:
+                                if len(f.verts) != 3:
+                                    continue
+                                pts = [v.co for v in f.verts]
+                                ds = [p[best_ax] - plane_c for p in pts]
+                                if (ds[0] > 0.0 and ds[1] > 0.0 and ds[2] > 0.0) or (ds[0] < 0.0 and ds[1] < 0.0 and ds[2] < 0.0):
+                                    continue
+                                cross_pts: list[tuple[float, float]] = []
+                                for e0, e1 in ((0, 1), (1, 2), (2, 0)):
+                                    d0, d1 = ds[e0], ds[e1]
+                                    if abs(d0) <= 1e-8:
+                                        cross_pts.append((float(pts[e0][lat_ax]), float(pts[e0].z)))
+                                    elif (d0 > 0.0) != (d1 > 0.0):
+                                        t = d0 / (d0 - d1)
+                                        p0, p1 = pts[e0], pts[e1]
+                                        cross_pts.append((
+                                            float(p0[lat_ax] + t * (p1[lat_ax] - p0[lat_ax])),
+                                            float(p0.z + t * (p1.z - p0.z)),
+                                        ))
+                                if len(cross_pts) >= 2:
+                                    segs.append((cross_pts[0][0], cross_pts[0][1], cross_pts[1][0], cross_pts[1][1]))
+                        finally:
+                            bm_s.free()
+                        env: dict[int, tuple[float, float]] = {}
+                        for zi, zk in enumerate(z_samples):
+                            xs: list[float] = []
+                            for x0, z0, x1, z1 in segs:
+                                if (z0 <= zk <= z1) or (z1 <= zk <= z0):
+                                    dz = z1 - z0
+                                    if abs(dz) < 1e-9:
+                                        xs.extend([x0, x1])
+                                    else:
+                                        xs.append(x0 + ((zk - z0) / dz) * (x1 - x0))
+                            if len(xs) >= 2:
+                                env[zi] = (min(xs), max(xs))
+                        return env
+
+                    n_sl = int(contour_slices)
+                    z_samples = [z_ov_lo + (z_ov_hi - z_ov_lo) * (k / max(1, n_sl - 1)) for k in range(n_sl)]
+                    env_n = _slice_contour_at_plane(o_neg, c_seam - 0.0012, z_samples)
+                    env_p = _slice_contour_at_plane(o_pos, c_seam + 0.0012, z_samples)
+                    worst_step = 0.0
+                    worst_info = None
+                    for zi, zk in enumerate(z_samples):
+                        if zi not in env_n or zi not in env_p:
+                            continue
+                        lo_n_z, hi_n_z = env_n[zi]
+                        lo_p_z, hi_p_z = env_p[zi]
+                        st_z = max(abs(lo_n_z - lo_p_z), abs(hi_n_z - hi_p_z))
+                        if st_z > worst_step:
+                            worst_step = st_z
+                            worst_info = (zk, 0.5 * (hi_n_z - lo_n_z), 0.5 * (hi_p_z - lo_p_z))
+                    if worst_info is not None and worst_step > float(max_contour_step_m):
+                        w_z, w_hn, w_hp = worst_info
+                        violations.append(
+                            f"MATING CROSS-SECTION CONTOUR STEP [{grp_name}]: '{o_neg.name}' <-> '{o_pos.name}' "
+                            f"outer cross-section mismatches by {worst_step * 1000.0:.2f} mm at Z={w_z:.4f} m "
+                            f"(half-widths {w_hn * 1000.0:.2f} mm vs {w_hp * 1000.0:.2f} mm, limit {max_contour_step_m * 1000.0:.2f} mm) — "
+                            f"match upper/lower bevel slopes & rear collar contour flush across the mating plane!"
                         )
 
     return violations

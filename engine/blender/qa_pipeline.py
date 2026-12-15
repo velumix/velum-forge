@@ -2702,6 +2702,7 @@ def run_pipeline(args: argparse.Namespace) -> dict:
                     break
 
             seam_dir = _oriented_dir((-0.78, -0.58, 0.34), args.forward_axis)
+            underside_seam_dir = _oriented_dir((-0.74, -0.56, -0.38), args.forward_axis)
             ortho_side_dir = _oriented_dir((-1.0, 0.0, 0.0), args.forward_axis)
             for si_idx, (oa, ob_, j_ctr, j_span) in enumerate(chosen_seams):
                 j_lo = j_ctr - Vector((j_span, j_span, j_span * 0.75))
@@ -2714,8 +2715,9 @@ def run_pipeline(args: argparse.Namespace) -> dict:
                     "path": s_png,
                     "projection": "PERSP",
                 })
-                # For the primary continuous/mating seam, ALSO render a dead-on Orthographic Backlit Side Macro
-                # against pure black background so even a 0.2 mm daylight slit or rail T-hole is immediately visible!
+                # For the primary continuous/mating seam, ALSO render BOTH:
+                #   1. A dead-on Orthographic Backlit Side Macro against pure black (catches >=0.2 mm slits/T-holes), AND
+                #   2. An Underside 3/4 Seam Clay Macro (catches lower-bevel/skirt contour mismatches hidden from above!)
                 if si_idx == 0:
                     o_lo = j_ctr - Vector((j_span * 0.65, j_span * 0.65, j_span * 0.75))
                     o_hi = j_ctr + Vector((j_span * 0.65, j_span * 0.65, j_span * 0.75))
@@ -2726,6 +2728,17 @@ def run_pipeline(args: argparse.Namespace) -> dict:
                         "label": f"ORTHO BACKLIT SEAM AUDIT: {oa.name} <-> {ob_.name}",
                         "path": so_png,
                         "projection": "ORTHO",
+                    })
+                    u_ctr = j_ctr - Vector((0.0, 0.0, j_span * 0.22))
+                    u_lo = u_ctr - Vector((j_span * 0.85, j_span * 0.85, j_span * 0.65))
+                    u_hi = u_ctr + Vector((j_span * 0.85, j_span * 0.85, j_span * 0.65))
+                    _frame_camera(cam, u_lo, u_hi, underside_seam_dir, "PERSP", res_x, res_y)
+                    su_png = os.path.join(args.out_dir, f"tile_topo_seam_under_{si_idx:02d}.png")
+                    _render_still(sc, su_png)
+                    topology_audit_tiles.append({
+                        "label": f"UNDERSIDE SEAM CLAY MACRO: {oa.name} <-> {ob_.name}",
+                        "path": su_png,
+                        "projection": "PERSP",
                     })
 
             if topology_audit_tiles:

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "velum-forge"
-version = "2.5.0"
+version = "3.0.0"
 description = "Velum Forge — AI-Driven B-Rep CAD, Blender 5.2+ Cycles PBR Baking, 4-Tier LOD & Game Asset Studio"
 readme = "README.md"
 license = { text = "MIT" }
@@ -19,6 +19,9 @@ dependencies = [
     "pillow",
     "numpy",
 ]
+
+[project.optional-dependencies]
+depth = ["onnxruntime>=1.17"]
 
 [project.scripts]
 vforge = "velum_forge.cli:main"

@@ -15,6 +15,8 @@ Blender GPU Cycles helpers (lazy `bpy` import, strictly GPU-only via
 from __future__ import annotations
 
 import argparse
+import importlib
+import importlib.util
 import json
 import math
 import os
@@ -422,7 +424,10 @@ def segment_ref_foreground(img_rgba_or_rgb: Any) -> tuple[np.ndarray, tuple[int,
         if float(bg_rgb.min()) >= 228.0:
             min_ch = rgb_f.min(axis=2)
             chroma = rgb_f.max(axis=2) - min_ch
+            luma_w = 0.299 * rgb_f[..., 0] + 0.587 * rgb_f[..., 1] + 0.114 * rgb_f[..., 2]
+            # Strip bright studio sweep & soft achromatic floor contact shadows connected to border
             eligible |= (min_ch >= 216.0) & (chroma <= 16.0)
+            eligible |= (luma_w >= 165.0) & (chroma <= 18.0) & (dist_all <= 92.0)
         visited = _flood_fill_from_borders(eligible)
         fg_raw = ~visited
         # Punch out enclosed pure-white studio backdrop holes (e.g. open stock A-frame windows, trigger guards, handle loops)
@@ -503,23 +508,62 @@ def segment_ref_foreground(img_rgba_or_rgb: Any) -> tuple[np.ndarray, tuple[int,
     return fg_mask, _mask_bbox(fg_mask), "outdoor_perspective"
 
 
+def _extract_clean_object_mask_from_rgba(
+    rgba: np.ndarray,
+    *,
+    object_mask: np.ndarray | None = None,
+) -> tuple[np.ndarray, bool]:
+    """Return `(mod_mask_bool, has_real_alpha)` excluding Cycles shadow-catcher aprons safely.
+
+    Protects thin translucent foliage/fins/glass: only trims wide semi-transparent shadow-catcher
+    aprons (`128 < alpha < 240`) when solid opaque interior pixels (`alpha >= 240`) represent
+    at least 50% of the `alpha > 128` region (so thin foliage/glass alpha cutouts are NEVER clipped).
+    """
+    h, w = rgba.shape[:2]
+    alpha = rgba[..., 3]
+    has_real_alpha = bool(np.any(alpha < 250) and np.any(alpha > 128))
+    if object_mask is not None:
+        m = np.asarray(object_mask, dtype=bool)
+        if m.shape != (h, w):
+            m_rgba = np.zeros((m.shape[0], m.shape[1], 4), dtype=np.uint8)
+            m_rgba[..., 3] = np.where(m, 255, 0).astype(np.uint8)
+            m = _resize_rgba(m_rgba, w, h)[..., 3] > 128
+        return m, has_real_alpha
+
+    if has_real_alpha:
+        m_lo = alpha > 128
+        m_hi = alpha >= 240
+        lo_cnt = int(m_lo.sum())
+        hi_cnt = int(m_hi.sum())
+        # Detect translucent shadow-catcher floor aprons while protecting thin foliage/glass (`hi_cnt < 0.5*lo_cnt`)
+        if lo_cnt >= 32 and hi_cnt >= max(16, int(0.50 * lo_cnt)):
+            apron_cnt = lo_cnt - hi_cnt
+            # Only strip when a meaningful translucent apron (> 3% of silhouette area) exists
+            if apron_cnt > max(12, int(0.03 * lo_cnt)):
+                m_clean = _dilate_box(m_hi, radius=1) & m_lo
+                if int(m_clean.sum()) >= max(16, int(0.50 * lo_cnt)):
+                    return m_clean, True
+        return m_lo, True
+
+    mod_mask, _, _ = segment_ref_foreground(rgba)
+    return mod_mask, False
+
+
 def place_tight_bbox_on_canvas(
     model_rgba: Any,
     ref_size: tuple[int, int],
     ref_bbox: tuple[int, int, int, int],
     bg_rgb: tuple[int, int, int] = (255, 255, 255),
+    *,
+    object_mask: np.ndarray | None = None,
 ) -> tuple[Any, np.ndarray]:
-    """Crop `alpha > 128` tight bbox of `model_rgba` and place aspect-locked inside `ref_bbox`.
+    """Crop `alpha > 128` tight bbox of `model_rgba` (excluding shadow-catcher aprons) and place inside `ref_bbox`.
 
     Eliminates uncropped framing-scale shrinkage (e.g. 18% smaller cap renders).
     Returns `(canvas_img_or_rgb_arr, placed_mask_bool)`.
     """
     rgba = _load_image_rgba(model_rgba)
-    alpha = rgba[..., 3]
-    if np.any(alpha < 250) and np.any(alpha > 128):
-        mod_mask = alpha > 128
-    else:
-        mod_mask, _, _ = segment_ref_foreground(rgba)
+    mod_mask, has_real_alpha = _extract_clean_object_mask_from_rgba(rgba, object_mask=object_mask)
 
     mx0, my0, mx1, my1 = _mask_bbox(mod_mask)
     crop_rgba = rgba[my0:my1, mx0:mx1]
@@ -563,7 +607,7 @@ def place_tight_bbox_on_canvas(
         patch = resized_rgba[sy0:sy1, sx0:sx1]
         pa = (patch[..., 3:4].astype(np.float32)) / 255.0
         # If input had no real alpha (opaque fallback), mask by foreground mask
-        if not (np.any(alpha < 250) and np.any(alpha > 128)):
+        if not has_real_alpha:
             pa = np.where(resized_mask[sy0:sy1, sx0:sx1, None], 1.0, 0.0).astype(np.float32)
         bg_patch = canvas[dy0:dy1, dx0:dx1].astype(np.float32)
         blended = patch[..., :3].astype(np.float32) * pa + bg_patch * (1.0 - pa)
@@ -573,6 +617,98 @@ def place_tight_bbox_on_canvas(
     if Image is not None:
         return Image.fromarray(canvas, mode="RGB"), placed_mask
     return canvas, placed_mask
+
+
+def compose_clean_photo_comparison(
+    ref_path: str | Path,
+    model_beauty_rgba_or_path: Any,
+    out_path: str | Path,
+    *,
+    object_mask: np.ndarray | None = None,
+    out_size: int = 720,
+    pad_frac: float = 0.08,
+    bg_rgb: tuple[int, int, int] = (255, 255, 255),
+    preserve_shadow_in_crop: bool = True,
+    labels: tuple[str, str] | None = None,
+) -> str:
+    """Compose a 1:1 tight-bbox side-by-side comparison (`ref` vs `model`) immune to shadow-catcher zoom-out.
+
+    Computes the model's tight square framing strictly from `object_mask` (or clean object alpha via
+    `_extract_clean_object_mask_from_rgba`), while cropping from the beauty render WITH its grounded
+    soft contact shadow intact inside `pad_frac` (when `preserve_shadow_in_crop=True`).
+    """
+    ref_rgba = _load_image_rgba(str(ref_path))
+    mod_rgba = _load_image_rgba(model_beauty_rgba_or_path)
+
+    ref_mask, ref_bbox, _ = segment_ref_foreground(str(ref_path))
+    mod_mask, mod_has_alpha = _extract_clean_object_mask_from_rgba(mod_rgba, object_mask=object_mask)
+    mod_bbox = _mask_bbox(mod_mask)
+
+    def _flatten_to_bg(rgba_in: np.ndarray, has_alpha: bool) -> np.ndarray:
+        if not has_alpha:
+            return rgba_in[..., :3].copy()
+        a = rgba_in[..., 3:4].astype(np.float32) / 255.0
+        bg = np.array(bg_rgb, dtype=np.float32)[None, None, :]
+        return np.clip(rgba_in[..., :3].astype(np.float32) * a + bg * (1.0 - a) + 0.5, 0.0, 255.0).astype(np.uint8)
+
+    ref_has_alpha = bool(np.any(ref_rgba[..., 3] < 250) and np.any(ref_rgba[..., 3] > 128))
+    ref_rgb = _flatten_to_bg(ref_rgba, ref_has_alpha)
+    mod_rgb = _flatten_to_bg(mod_rgba, mod_has_alpha)
+
+    if not preserve_shadow_in_crop:
+        bg_u8 = np.array(bg_rgb, dtype=np.uint8)
+        mod_rgb = np.where(mod_mask[..., None], mod_rgb, bg_u8[None, None, :])
+
+    def _fit_square_by_bbox(rgb_arr: np.ndarray, bbox: tuple[int, int, int, int]) -> np.ndarray:
+        h_a, w_a = rgb_arr.shape[:2]
+        x0, y0, x1, y1 = [int(v) for v in bbox]
+        bw = max(1, x1 - x0)
+        bh = max(1, y1 - y0)
+        side = max(1, int(round(max(bw, bh) * (1.0 + 2.0 * float(pad_frac)))))
+        cx = 0.5 * (x0 + x1)
+        cy = 0.5 * (y0 + y1)
+        # Sample full square centered on the TRUE object bbox (preserving soft shadows inside the pad!)
+        sx0 = int(round(cx - 0.5 * side))
+        sy0 = int(round(cy - 0.5 * side))
+        sx1 = sx0 + side
+        sy1 = sy0 + side
+
+        sq = np.empty((side, side, 4), dtype=np.uint8)
+        sq[..., 0], sq[..., 1], sq[..., 2], sq[..., 3] = int(bg_rgb[0]), int(bg_rgb[1]), int(bg_rgb[2]), 255
+        ix0 = max(0, sx0)
+        iy0 = max(0, sy0)
+        ix1 = min(w_a, sx1)
+        iy1 = min(h_a, sy1)
+        if ix1 > ix0 and iy1 > iy0:
+            dx0 = ix0 - sx0
+            dy0 = iy0 - sy0
+            sq[dy0 : dy0 + (iy1 - iy0), dx0 : dx0 + (ix1 - ix0), :3] = rgb_arr[iy0:iy1, ix0:ix1]
+        return _resize_rgba(sq, int(out_size), int(out_size))
+
+    sz = max(128, int(out_size))
+    left = _fit_square_by_bbox(ref_rgb, ref_bbox)
+    right = _fit_square_by_bbox(mod_rgb, mod_bbox)
+
+    gap = 12
+    pad = 12
+    hdr_h = 30 if labels else 0
+    w_tot = pad * 2 + sz * 2 + gap
+    h_tot = hdr_h + pad * 2 + sz
+    canvas = np.full((h_tot, w_tot, 4), (24, 27, 34, 255), dtype=np.uint8)
+    canvas[hdr_h + pad : hdr_h + pad + sz, pad : pad + sz] = left
+    canvas[hdr_h + pad : hdr_h + pad + sz, pad + sz + gap : pad + sz * 2 + gap] = right
+
+    if labels and Image is not None:
+        im = Image.fromarray(canvas[..., :3], mode="RGB")
+        draw = ImageDraw.Draw(im)
+        f_lbl = _load_pil_font(14, bold=True)
+        draw.text((pad, 7), str(labels[0]), fill=(34, 211, 238), font=f_lbl)
+        draw.text((pad + sz + gap, 7), str(labels[1]), fill=(74, 222, 128), font=f_lbl)
+        os.makedirs(os.path.dirname(os.path.abspath(str(out_path))), exist_ok=True)
+        im.save(str(out_path), format="PNG")
+        return os.path.abspath(str(out_path))
+
+    return _save_png_rgba(canvas[..., :3], out_path)
 
 
 def _edge_chamfer_distance(
@@ -761,28 +897,29 @@ def compute_pixel_verification_metrics(
     ref_length_mm: float | None = None,
     facing_right: bool | None = None,
     ref_role: str = "",
+    object_mask: np.ndarray | None = None,
+    precomputed_ref_seg: tuple[np.ndarray, tuple[int, int, int, int], str] | None = None,
 ) -> dict[str, Any]:
     """Compute hard quantitative alignment & shape metrics between reference and model render."""
     ref_rgba = _load_image_rgba(ref_img)
     ref_h_img, ref_w_img = ref_rgba.shape[:2]
-    ref_mask, ref_bbox, seg_mode = segment_ref_foreground(ref_img)
+    if precomputed_ref_seg is not None:
+        ref_mask, ref_bbox, seg_mode = precomputed_ref_seg
+    else:
+        ref_mask, ref_bbox, seg_mode = segment_ref_foreground(ref_img)
     rx0, ry0, rx1, ry1 = ref_bbox
     rw = max(1, rx1 - rx0)
     rh = max(1, ry1 - ry0)
 
     mod_rgba = _load_image_rgba(model_rgba)
-    mod_alpha = mod_rgba[..., 3]
-    if np.any(mod_alpha < 250) and np.any(mod_alpha > 128):
-        mod_raw_mask = mod_alpha > 128
-    else:
-        mod_raw_mask, _, _ = segment_ref_foreground(mod_rgba)
+    mod_raw_mask, _ = _extract_clean_object_mask_from_rgba(mod_rgba, object_mask=object_mask)
     mx0, my0, mx1, my1 = _mask_bbox(mod_raw_mask)
     mw = max(1, mx1 - mx0)
     mh = max(1, my1 - my0)
 
     bg_rgb = _sample_border_bg_rgb(ref_rgba) if seg_mode == "studio_backdrop" else (255, 255, 255)
     placed_canvas, placed_mask = place_tight_bbox_on_canvas(
-        mod_rgba, (ref_w_img, ref_h_img), ref_bbox, bg_rgb=bg_rgb
+        mod_rgba, (ref_w_img, ref_h_img), ref_bbox, bg_rgb=bg_rgb, object_mask=mod_raw_mask
     )
     placed_rgb = _load_image_rgba(placed_canvas)[..., :3]
 
@@ -1136,9 +1273,23 @@ def _select_scene_targets() -> list[Any]:
     excluded = set()
     for col in bpy.data.collections:
         nm = col.name
-        if nm in {"SC_Studio", "PreviewStudio", "QA_Studio", "VF_RefStudio_ref"} or nm.endswith(("_ref", "_LOD1", "_LOD2", "_LOD3")) or nm.startswith("EXPORT_"):
+        if (
+            bool(col.get("vf_ignore_qa"))
+            or bool(col.get("vf_no_export"))
+            or nm in {"SC_Studio", "PreviewStudio", "QA_Studio", "VF_RefStudio_ref"}
+            or nm.endswith(("_ref", "_LOD1", "_LOD2", "_LOD3"))
+            or nm.startswith("EXPORT_")
+        ):
             excluded.update(col.all_objects)
-    obs = [o for o in bpy.context.scene.objects if o.type == "MESH" and o not in excluded and not o.hide_render]
+    obs = [
+        o
+        for o in bpy.context.scene.objects
+        if o.type == "MESH"
+        and o not in excluded
+        and not bool(o.get("vf_ignore_qa"))
+        and not bool(o.get("vf_no_export"))
+        and not o.hide_render
+    ]
     non_cube = [o for o in obs if o.name != "Cube"]
     return non_cube or obs
 
@@ -1308,15 +1459,17 @@ def solve_reference_camera_pose(
     spec_path: str | Path | None = None,
     ref_index: int = 0,
     out_best_png: str | Path | None = None,
+    geometry_engine: str = "cycles",
 ) -> dict[str, Any]:
     """2-stage coarse -> fine camera pose search maximizing tight-bbox `silhouette_iou`.
 
-    Sweeps `(lens_mm, azimuth_deg, elevation_deg, roll_deg)` using fast GPU-only
-    `film_transparent=True` Cycles renders (Stage 1 coarse at 256px + zero-cost 2D roll
-    sweep; Stage 2 fine 3D Cycles verification at full `res`).
+    Sweeps `(lens_mm, azimuth_deg, elevation_deg, roll_deg)` using either:
+    - `geometry_engine="fast"` / `"auto"`: ~16 ms/frame `BLENDER_WORKBENCH` silhouette sweep + EEVEE normal tie-breaker (~4 s total!), or
+    - `geometry_engine="cycles"` (default): GPU-only `film_transparent=True` Cycles renders.
     """
     bpy = _require_bpy()
     bake, core = _load_vflib_mods()
+    use_fast = str(geometry_engine or "cycles").strip().lower() in ("fast", "workbench", "eevee")
 
     ref_rgba = _load_image_rgba(str(ref_img_path))
     rh, rw = ref_rgba.shape[:2]
@@ -1342,6 +1495,7 @@ def solve_reference_camera_pose(
 
     saved_cam = sc.camera
     saved_world = sc.world
+    saved_eng = sc.render.engine
     saved_rx, saved_ry = sc.render.resolution_x, sc.render.resolution_y
     saved_pct = sc.render.resolution_percentage
     saved_transp = sc.render.film_transparent
@@ -1356,20 +1510,25 @@ def solve_reference_camera_pose(
         for o in sc.objects:
             o.hide_render = o not in targets
 
-        studio_col, studio_world = setup_product_verification_studio(sc, lo, hi, white_bg=True)
+        if use_fast:
+            studio_col = core.fresh_collection("VF_RefStudio_ref")
+        else:
+            studio_col, studio_world = setup_product_verification_studio(sc, lo, hi, white_bg=True)
         cam_data = bpy.data.cameras.new("VF_PoseSolveCam")
         cam = bpy.data.objects.new("VF_PoseSolveCam", cam_data)
         studio_col.objects.link(cam)
         sc.camera = cam
 
-        bake.enable_cycles_gpu(sc, use_denoising=False)
+        if not use_fast:
+            bake.enable_cycles_gpu(sc, use_denoising=False)
+        else:
+            bake.configure_safe_threads(sc)
         sc.render.resolution_percentage = 100
         sc.render.film_transparent = True
         sc.render.image_settings.file_format = "PNG"
         sc.render.image_settings.color_mode = "RGBA"
 
         def _render_pose_rgba(lens_v: float, az_v: float, el_v: float, roll_v: float, rx_v: int, ry_v: int, smp_v: int, tag: str) -> str:
-            sc.cycles.samples = max(4, int(smp_v))
             sc.render.resolution_x = rx_v
             sc.render.resolution_y = ry_v
             _frame_pose_camera(
@@ -1385,14 +1544,19 @@ def solve_reference_camera_pose(
                 distance_scale=dist_s,
             )
             tmp_png = os.path.join(tmp_dir, f"{tag}.png")
+            if use_fast:
+                return render_model_silhouette_fast(sc, cam, tmp_png, clay_preview=False)
+            sc.cycles.samples = max(4, int(smp_v))
             bake.render_still_safe(sc, tmp_png, cooldown=0.0)
             return tmp_png
 
-        def _eval_pose(lens_v: float, az_v: float, el_v: float, roll_v: float, tag: str) -> tuple[tuple[float, float], dict[str, Any], str]:
+        ref_full_mask, ref_full_bbox, ref_full_seg_mode = segment_ref_foreground(str(ref_img_path))
+        ref_full_seg = (ref_full_mask, ref_full_bbox, ref_full_seg_mode)
+
+        def _eval_pose(lens_v: float, az_v: float, el_v: float, roll_v: float, tag: str) -> tuple[tuple[float, float], str]:
             tmp_png = _render_pose_rgba(lens_v, az_v, el_v, roll_v, res_x, res_y, samples, tag)
-            m = compute_pixel_verification_metrics(ref_rgba, tmp_png)
-            score = (float(m["silhouette_iou"]), -float(m["slice_10_width_err_pct"]))
-            return score, m, tmp_png
+            score = _fast_silhouette_pose_score(ref_full_mask, ref_full_bbox, tmp_png)
+            return score, tmp_png
 
         # Stage 1: Perspective focal-length + full/seeded azimuth/elevation search (+ free 2D roll check!)
         coarse_cands: list[tuple[tuple[float, float], dict[str, float]]] = []
@@ -1403,13 +1567,11 @@ def solve_reference_camera_pose(
             coarse_az = [-150.0, -120.0, -90.0, -60.0, -30.0, 0.0, 30.0, 60.0, 90.0, 120.0, 150.0]
         coarse_el = [max(-30.0, min(75.0, el0 + d)) for d in (-10.0, 0.0, 10.0)]
         coarse_lens = [lens0] if "lens_mm" in pose0 else [35.0, 50.0, 85.0]
-        ref_coarse_rgba = _resize_rgba(ref_rgba, c_res_x, c_res_y)
         # Preserve exact explicit/subject mask when evaluating coarse candidates!
-        ref_full_mask, _, _ = segment_ref_foreground(str(ref_img_path))
-        ref_coarse_rgba = ref_coarse_rgba.copy()
         m_rgba_tmp = np.zeros((rh, rw, 4), dtype=np.uint8)
         m_rgba_tmp[..., 3] = np.where(ref_full_mask, 255, 0).astype(np.uint8)
-        ref_coarse_rgba[..., 3] = _resize_rgba(m_rgba_tmp, c_res_x, c_res_y)[..., 3]
+        ref_coarse_mask = _resize_rgba(m_rgba_tmp, c_res_x, c_res_y)[..., 3] > 128
+        ref_coarse_bbox = _mask_bbox(ref_coarse_mask)
 
         idx = 0
         for lv in coarse_lens:
@@ -1420,8 +1582,7 @@ def solve_reference_camera_pose(
                     c_arr = _load_image_rgba(c_png)
                     for r_sign_ang in (-6.0, -3.0, 0.0, 3.0, 6.0):
                         rot_arr = _rotate_rgba_2d(c_arr, r_sign_ang)
-                        m_c = compute_pixel_verification_metrics(ref_coarse_rgba, rot_arr)
-                        sc_c = (float(m_c["silhouette_iou"]), -float(m_c["slice_10_width_err_pct"]))
+                        sc_c = _fast_silhouette_pose_score(ref_coarse_mask, ref_coarse_bbox, rot_arr)
                         # Both signs will be tested in 3D during Stage 2
                         coarse_cands.append((sc_c, {"lens_mm": lv, "azimuth_deg": av, "elevation_deg": ev, "roll_deg": r_sign_ang}))
 
@@ -1442,11 +1603,10 @@ def solve_reference_camera_pose(
 
         # Step 2a: lock best 3D roll on top coarse (az, el, lens)
         for ri, rv in enumerate(roll_Seeds):
-            sc_val, m_val, png_val = _eval_pose(b_ln, b_az, b_el, rv, f"fine_roll_{ri:02d}")
+            sc_val, png_val = _eval_pose(b_ln, b_az, b_el, rv, f"fine_roll_{ri:02d}")
             if sc_val > best_score:
                 best_score = sc_val
                 best_pose = {"lens_mm": b_ln, "azimuth_deg": b_az, "elevation_deg": b_el, "roll_deg": rv, "distance_scale": dist_s}
-                best_metrics = m_val
                 best_png = png_val
 
         # Step 2b: refine az/el/lens around best roll
@@ -1465,12 +1625,84 @@ def solve_reference_camera_pose(
                 break
 
         for f_i, (lv, av, ev, rv) in enumerate(fine_cands):
-            sc_val, m_val, png_val = _eval_pose(lv, av, ev, rv, f"fine_{f_i:03d}")
+            sc_val, png_val = _eval_pose(lv, av, ev, rv, f"fine_{f_i:03d}")
             if sc_val > best_score:
                 best_score = sc_val
                 best_pose = {"lens_mm": lv, "azimuth_deg": av, "elevation_deg": ev, "roll_deg": rv, "distance_scale": dist_s}
-                best_metrics = m_val
                 best_png = png_val
+
+        if best_png:
+            best_metrics = compute_pixel_verification_metrics(ref_rgba, best_png, precomputed_ref_seg=ref_full_seg)
+
+        # Step 2c (v2.7): Normal-assisted tie-breaker among top fine candidates when a verified Ref NB3 Normal exists!
+        # Breaks silhouette-plateau pitch/roll ambiguities using 4-sample camera-space normal alignment.
+        ref_nrm_pose = find_reference_normal_map(str(ref_img_path))
+        if ref_nrm_pose is not None and ref_nrm_pose.is_file() and best_png:
+            try:
+                tie_cands: list[tuple[float, float, float, float]] = [
+                    (best_pose["lens_mm"], best_pose["azimuth_deg"], best_pose["elevation_deg"], best_pose["roll_deg"]),
+                    (best_pose["lens_mm"], best_pose["azimuth_deg"], max(-30.0, min(75.0, best_pose["elevation_deg"] - 2.5)), best_pose["roll_deg"]),
+                    (best_pose["lens_mm"], best_pose["azimuth_deg"], max(-30.0, min(75.0, best_pose["elevation_deg"] + 2.5)), best_pose["roll_deg"]),
+                ]
+                best_tie_score = -1e9
+                for ti, (lv, av, ev, rv) in enumerate(tie_cands):
+                    if ti == 0:
+                        m_t, p_t = best_metrics, best_png
+                    else:
+                        sc_t, p_t = _eval_pose(lv, av, ev, rv, f"nrmtie_{ti:02d}")
+                        if float(sc_t[0]) < float(best_metrics.get("silhouette_iou", 0.0)) - 0.015:
+                            continue
+                        m_t = compute_pixel_verification_metrics(ref_rgba, p_t, precomputed_ref_seg=ref_full_seg)
+                    # Skip candidates that materially worsen silhouette IoU
+                    if float(m_t.get("silhouette_iou", 0.0)) < float(best_metrics.get("silhouette_iou", 0.0)) - 0.015:
+                        continue
+                    _frame_pose_camera(
+                        cam, lo, hi, lens_mm=lv, azimuth_deg=av, elevation_deg=ev, roll_deg=rv,
+                        res_x=res_x, res_y=res_y, distance_scale=dist_s,
+                    )
+                    sc.render.resolution_x = res_x
+                    sc.render.resolution_y = res_y
+                    tmp_nrm = os.path.join(tmp_dir, f"nrmtie_{ti:02d}_nrm.png")
+                    render_model_camera_normal_map(sc, cam, tmp_nrm, samples=4, engine=("eevee" if use_fast else "cycles"))
+                    c_sh = tuple(m_t.get("core_shift_px") or (0, 0))
+                    n_m = compute_normal_verification_metrics(
+                        str(ref_nrm_pose),
+                        tmp_nrm,
+                        core_shift_px=(int(c_sh[0]), int(c_sh[1])),
+                    )
+                    cos_t = float(n_m.get("macro_tol_cos", n_m.get("normal_cosine_sim", 0.0))) if n_m.get("available") else 0.0
+                    joint_sc = (
+                        float(m_t.get("silhouette_iou", 0.0))
+                        + 0.15 * cos_t
+                        - 0.002 * float(m_t.get("slice_10_width_err_pct", 0.0))
+                    )
+                    if joint_sc > best_tie_score:
+                        best_tie_score = joint_sc
+                        best_pose = {"lens_mm": lv, "azimuth_deg": av, "elevation_deg": ev, "roll_deg": rv, "distance_scale": dist_s}
+                        best_metrics = m_t
+                        best_png = p_t
+            except Exception:
+                pass
+
+        # In fast mode, render the single winning pose with shaded Workbench clay preview for crisp 4-panel inspection!
+        if use_fast and best_png:
+            sc.render.resolution_x = res_x
+            sc.render.resolution_y = res_y
+            _frame_pose_camera(
+                cam,
+                lo,
+                hi,
+                lens_mm=best_pose["lens_mm"],
+                azimuth_deg=best_pose["azimuth_deg"],
+                elevation_deg=best_pose["elevation_deg"],
+                roll_deg=best_pose["roll_deg"],
+                res_x=res_x,
+                res_y=res_y,
+                distance_scale=best_pose["distance_scale"],
+            )
+            clay_png = os.path.join(tmp_dir, "best_clay_preview.png")
+            render_model_silhouette_fast(sc, cam, clay_png, clay_preview=True)
+            best_png = clay_png
 
         saved_render = ""
         if out_best_png and best_png and os.path.isfile(best_png):
@@ -1497,7 +1729,7 @@ def solve_reference_camera_pose(
                     })
                     refs[ref_index]["camera"] = cam_dict
                     spec_data["references"] = refs
-                    sp.write_text(json.dumps(spec_data, indent=2), encoding="utf-8")
+                    sp.write_text(json.dumps(spec_data, indent=2) + "\n", encoding="utf-8", newline="\n")
             except Exception:
                 pass
 
@@ -1505,6 +1737,7 @@ def solve_reference_camera_pose(
             "pose": {k: round(float(v), 3) for k, v in best_pose.items()},
             "metrics": best_metrics,
             "best_render_path": saved_render,
+            "geometry_engine": "fast" if use_fast else "cycles",
         }
     finally:
         for o, h in saved_hide.items():
@@ -1515,6 +1748,7 @@ def solve_reference_camera_pose(
                 pass
         sc.camera = saved_cam
         sc.world = saved_world
+        sc.render.engine = saved_eng
         sc.render.resolution_x = saved_rx
         sc.render.resolution_y = saved_ry
         sc.render.resolution_percentage = saved_pct
@@ -1757,7 +1991,7 @@ def render_material_vs_ref_swatch(
 
 
 # ---------------------------------------------------------------------------
-# 3D Asset Camera-Space Normal Map Verification (3D Model vs Ref NB3 Normal)
+# 3D Asset Camera-Space Normal & Depth Verification (v2.7 Localized + Crease + Depth)
 # ---------------------------------------------------------------------------
 
 _WEAPON_NORMAL_ZONES: list[tuple[str, str, float, float, float, float]] = [
@@ -1772,6 +2006,43 @@ _WEAPON_NORMAL_ZONES: list[tuple[str, str, float, float, float, float]] = [
     ("muzzle_barrel", "Muzzle / Suppressor", 0.78, 0.16, 1.00, 0.60),
 ]
 
+_CATEGORY_NORMAL_ZONES: dict[str, list[tuple[str, str, float, float, float, float]]] = {
+    "weapon": _WEAPON_NORMAL_ZONES,
+    "ugc": [
+        ("crown_top_silhouette", "Top Crown / Primary Shell", 0.08, 0.00, 0.92, 0.56),
+        ("front_emblem_visor", "Front Emblem / Visor / Bill", 0.22, 0.28, 1.00, 0.95),
+        ("strap_buckle_hardware", "Band, Chinstrap & Hardware Trim", 0.05, 0.48, 0.95, 0.92),
+        ("lower_rim_cavity", "Lower Rim & Avatar Fit Edge", 0.05, 0.64, 0.95, 1.00),
+    ],
+    "vehicle": [
+        ("front_fascia_grille", "Front Fascia & Grille", 0.00, 0.35, 0.32, 0.92),
+        ("hood_fenders", "Hood & Front Fender", 0.14, 0.18, 0.50, 0.65),
+        ("cabin_greenhouse", "Roofline & Glass", 0.28, 0.00, 0.76, 0.52),
+        ("wheels_arches", "Wheels & Arches", 0.08, 0.55, 0.92, 1.00),
+        ("rear_deck_taillights", "Rear Deck & Taillights", 0.68, 0.25, 1.00, 0.95),
+    ],
+    "building": [
+        ("roofline_parapet", "Roofline & Parapet", 0.00, 0.00, 1.00, 0.32),
+        ("upper_facade_windows", "Upper Facade & Windows", 0.05, 0.20, 0.95, 0.62),
+        ("signage_canopy", "Signage & Canopy", 0.08, 0.34, 0.92, 0.68),
+        ("entry_storefront_doors", "Storefront & Entry Doors", 0.10, 0.52, 0.90, 0.98),
+        ("ground_plinth_base", "Base Plinth & Datum", 0.00, 0.74, 1.00, 1.00),
+    ],
+    "organic": [
+        ("head_eyes_mouth", "Head & Jaw", 0.00, 0.10, 0.36, 0.85),
+        ("dorsal_ridge_fins", "Dorsal Profile & Fins", 0.16, 0.00, 0.82, 0.48),
+        ("midbody_lateral", "Midbody Contour", 0.24, 0.22, 0.76, 0.82),
+        ("tail_caudal", "Peduncle & Tail", 0.68, 0.08, 1.00, 0.92),
+    ],
+    "cad": [
+        ("upper_flange_boss", "Upper Feature / Boss", 0.10, 0.00, 0.90, 0.42),
+        ("left_profile_chamfer", "Left Wall & Chamfers", 0.00, 0.15, 0.46, 0.88),
+        ("center_core_assembly", "Core Body & Ports", 0.22, 0.22, 0.78, 0.78),
+        ("right_profile_chamfer", "Right Wall & Bosses", 0.54, 0.15, 1.00, 0.88),
+        ("base_mount_foot", "Base Mounting Foot", 0.08, 0.62, 0.92, 1.00),
+    ],
+}
+
 _GENERIC_NORMAL_ZONES: list[tuple[str, str, float, float, float, float]] = [
     ("upper_left", "Upper-Left", 0.00, 0.00, 0.50, 0.50),
     ("upper_right", "Upper-Right", 0.50, 0.00, 1.00, 0.50),
@@ -1779,6 +2050,23 @@ _GENERIC_NORMAL_ZONES: list[tuple[str, str, float, float, float, float]] = [
     ("lower_right", "Lower-Right", 0.50, 0.50, 1.00, 1.00),
     ("center_core", "Center Core", 0.20, 0.20, 0.80, 0.80),
 ]
+
+
+def _resolve_normal_zones_for_kind(kind: str) -> tuple[list[tuple[str, str, float, float, float, float]], bool]:
+    ck = str(kind or "prop").strip().lower()
+    if ck in ("weapon", "firearm", "smg", "rifle", "pistol", "shotgun"):
+        return _WEAPON_NORMAL_ZONES, True
+    if ck in ("ugc", "hat", "cap", "helmet"):
+        return _CATEGORY_NORMAL_ZONES["ugc"], False
+    if ck in ("vehicle", "boat", "car"):
+        return _CATEGORY_NORMAL_ZONES["vehicle"], False
+    if ck in ("building", "arch"):
+        return _CATEGORY_NORMAL_ZONES["building"], False
+    if ck in ("organic", "fish", "creature"):
+        return _CATEGORY_NORMAL_ZONES["organic"], False
+    if ck in ("cad", "prop", "retexture"):
+        return _CATEGORY_NORMAL_ZONES["cad"], False
+    return _GENERIC_NORMAL_ZONES, False
 
 
 def find_reference_normal_map(
@@ -1825,11 +2113,198 @@ def find_reference_normal_map(
     return None
 
 
+def find_reference_depth_map(
+    ref_img_path: str | Path,
+    *,
+    allow_integrated: bool = True,
+    allow_fallback: bool = False,
+) -> tuple[Path | None, str]:
+    """Locate a verified Stage 0 Reference Depth/Height map (`nanobanana`, `local_onnx`, or `integrated_from_nanobanana_normal`).
+
+    Respects Stage 0 cross-check reliability (`depth_is_independent` / `depth_reliability`):
+    if an external or local ONNX depth map was downgraded to advisory-only (`depth_is_independent is False`,
+    e.g., `corr < 0.50`, `outdoor_perspective`, or `retexture`), returns `"integrated_from_nanobanana_normal"`
+    instead of an independent depth source so QA never false-caps on unreliable monocular depth.
+
+    Returns `(depth_path_or_None, depth_source_tag)`.
+    """
+    if not ref_img_path:
+        return None, ""
+    rp = Path(str(ref_img_path))
+    if not rp.name:
+        return None, ""
+    dn_dir = rp.parent / "depth_normal"
+    if not dn_dir.is_dir():
+        return None, ""
+
+    an_json = rp.parent / "ref_analysis.json"
+    if an_json.is_file():
+        try:
+            an = json.loads(an_json.read_text(encoding="utf-8-sig"))
+            for item in an.get("references") or []:
+                src_p = Path(str(item.get("source") or ""))
+                if src_p.name.lower() == rp.name.lower():
+                    ds = str(item.get("depth_source") or "")
+                    dp_str = str(item.get("depth_path") or "")
+                    is_indep_flag = item.get("depth_is_independent")
+                    if dp_str and Path(dp_str).is_file():
+                        if ds in ("nanobanana", "local_onnx"):
+                            if is_indep_flag is False:
+                                if allow_integrated:
+                                    return Path(dp_str), "integrated_from_nanobanana_normal"
+                                return None, ""
+                            return Path(dp_str), ds
+                        if allow_integrated and ds == "integrated_from_nanobanana_normal":
+                            return Path(dp_str), ds
+                        if allow_fallback:
+                            return Path(dp_str), ds or "local_fallback"
+        except Exception:
+            pass
+
+    for suffix in ("_depth_nb", "_depth_nanobanana"):
+        for ext in (".png", ".jpg", ".jpeg", ".webp"):
+            cand = dn_dir / f"{rp.stem}{suffix}{ext}"
+            if cand.is_file():
+                return cand, "nanobanana"
+
+    if allow_fallback:
+        cand = dn_dir / f"{rp.stem}_depth.png"
+        if cand.is_file():
+            return cand, "local_fallback"
+    return None, ""
+
+
 def _decode_opengl_normal_rgb(rgb_u8: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     f = rgb_u8[..., :3].astype(np.float32) / 127.5 - 1.0
     nx, ny, nz = f[..., 0], f[..., 1], f[..., 2]
     n_len = np.sqrt(nx * nx + ny * ny + nz * nz + 1e-8)
     return nx / n_len, ny / n_len, nz / n_len
+
+
+def _gaussian_blur_2d(arr: np.ndarray, sigma: float) -> np.ndarray:
+    """Fast separable 2D Gaussian filter (scipy fast path + pure-NumPy fallback inside Blender)."""
+    s = float(sigma)
+    if s <= 0.15:
+        return arr.astype(np.float32, copy=True)
+    try:
+        from scipy import ndimage as _ndi  # type: ignore
+
+        return _ndi.gaussian_filter(arr.astype(np.float32), s).astype(np.float32)
+    except Exception:
+        pass
+    r = max(1, int(math.ceil(3.0 * s)))
+    kx = np.arange(-r, r + 1, dtype=np.float32)
+    kern = np.exp(-0.5 * (kx / s) ** 2)
+    kern /= float(np.sum(kern))
+    h, w = arr.shape
+    a = arr.astype(np.float32)
+    px = np.pad(a, ((0, 0), (r, r)), mode="edge")
+    tmp = np.zeros_like(a, dtype=np.float32)
+    for i, kv in enumerate(kern):
+        tmp += float(kv) * px[:, i : i + w]
+    py = np.pad(tmp, ((r, r), (0, 0)), mode="edge")
+    out = np.zeros_like(a, dtype=np.float32)
+    for i, kv in enumerate(kern):
+        out += float(kv) * py[i : i + h, :]
+    return out
+
+
+def _min_filter_box(arr: np.ndarray, radius: int) -> np.ndarray:
+    """Separable 2D minimum filter over `(2*radius+1) x (2*radius+1)` window (pure NumPy)."""
+    r = max(0, int(radius))
+    if r == 0:
+        return arr.copy()
+    try:
+        from scipy import ndimage as _ndi  # type: ignore
+
+        return _ndi.minimum_filter(arr, size=2 * r + 1)
+    except Exception:
+        pass
+    h, w = arr.shape
+    px = np.pad(arr, ((0, 0), (r, r)), mode="edge")
+    tmp = px[:, r : r + w].copy()
+    for dx in range(-r, r + 1):
+        if dx != 0:
+            np.minimum(tmp, px[:, r + dx : r + dx + w], out=tmp)
+    py = np.pad(tmp, ((r, r), (0, 0)), mode="edge")
+    out = py[r : r + h, :].copy()
+    for dy in range(-r, r + 1):
+        if dy != 0:
+            np.minimum(out, py[r + dy : r + dy + h, :], out=out)
+    return out
+
+
+def _erode_mask_n(mask: np.ndarray, iterations: int) -> np.ndarray:
+    m = mask.astype(bool, copy=True)
+    for _ in range(max(0, int(iterations))):
+        p = np.pad(m, ((1, 1), (1, 1)), mode="constant", constant_values=False)
+        m = p[1:-1, 1:-1] & p[:-2, 1:-1] & p[2:, 1:-1] & p[1:-1, :-2] & p[1:-1, 2:]
+        if not np.any(m):
+            break
+    return m
+
+
+def _label_components_4(mask: np.ndarray) -> tuple[np.ndarray, int]:
+    """4-connected component labeling (scipy fast path + pure-NumPy BFS fallback)."""
+    m = mask.astype(bool)
+    if not np.any(m):
+        return np.zeros(m.shape, dtype=np.int32), 0
+    try:
+        from scipy import ndimage as _ndi  # type: ignore
+
+        lbl, nc = _ndi.label(m)
+        return lbl.astype(np.int32), int(nc)
+    except Exception:
+        pass
+    h, w = m.shape
+    lbl = np.zeros((h, w), dtype=np.int32)
+    vis = np.zeros((h, w), dtype=bool)
+    nc = 0
+    ys, xs = np.where(m)
+    for sy, sx in zip(ys.tolist(), xs.tolist()):
+        if vis[sy, sx]:
+            continue
+        nc += 1
+        stack = [(sy, sx)]
+        vis[sy, sx] = True
+        while stack:
+            cy, cx = stack.pop()
+            lbl[cy, cx] = nc
+            for ny, nx in ((cy - 1, cx), (cy + 1, cx), (cy, cx - 1), (cy, cx + 1)):
+                if 0 <= ny < h and 0 <= nx < w and m[ny, nx] and not vis[ny, nx]:
+                    vis[ny, nx] = True
+                    stack.append((ny, nx))
+    return lbl, nc
+
+
+def _integrate_normal_mirror_dct(
+    nx: np.ndarray,
+    ny: np.ndarray,
+    nz: np.ndarray,
+    mask: np.ndarray,
+    *,
+    nz_min: float = 0.45,
+) -> np.ndarray:
+    """Pure-NumPy Mirror-DCT Frankot-Chellappa integration of unit OpenGL normals into relative height Z."""
+    h, w = mask.shape[:2]
+    m = mask.astype(bool)
+    if h < 4 or w < 4 or not np.any(m):
+        return np.zeros((h, w), dtype=np.float32)
+    nz_safe = np.maximum(nz, float(nz_min))
+    p = np.where(m, -nx / nz_safe, 0.0).astype(np.float64)
+    q = np.where(m, ny / nz_safe, 0.0).astype(np.float64)
+    p_pad = np.block([[p, -p[:, ::-1]], [p[::-1, :], -p[::-1, ::-1]]])
+    q_pad = np.block([[q, q[:, ::-1]], [-q[::-1, :], -q[::-1, ::-1]]])
+    fy = np.fft.fftfreq(2 * h)[:, None] * (2.0 * math.pi)
+    fx = np.fft.fftfreq(2 * w)[None, :] * (2.0 * math.pi)
+    P_hat = np.fft.fft2(p_pad)
+    Q_hat = np.fft.fft2(q_pad)
+    denom = fx * fx + fy * fy
+    denom[0, 0] = 1.0
+    Z_hat = (-1j * fx * P_hat - 1j * fy * Q_hat) / denom
+    Z_hat[0, 0] = 0.0
+    z = np.real(np.fft.ifft2(Z_hat))[:h, :w].astype(np.float32)
+    return np.where(m, z - float(np.median(z[m])), 0.0).astype(np.float32)
 
 
 def _classify_normal_surface_form(
@@ -1948,10 +2423,11 @@ def compute_normal_verification_metrics(
     facing_right: bool | None = None,
     return_arrays: bool = False,
 ) -> dict[str, Any]:
-    """Compare a 3D asset's rendered Blender Camera-Space Normal Map against a Reference Nano Banana 3 Normal Map.
+    """Compare a 3D asset's rendered Blender Camera-Space Normal Map against a Reference NB3 Normal Map (v2.7).
 
-    Catches flat-box approximations, missing 45-deg chamfers, wrong cylinder roundness, and bad shading
-    even when a 2D binary silhouette matches at 0.95+ IoU!
+    Combines global curvature checks with localized macro-form (`LP_tol`), contiguous >45-deg hotspot cluster
+    detection, 6x6 worst-tile gating, strict 45-deg directional bevel agreement, opposite-sign pitch-flip
+    detection, and adaptive interior 3D normal-crease alignment (`interior_crease_f1`).
     """
     ref_n_rgba = _load_image_rgba(ref_normal_img)
     ref_n_rgb = ref_n_rgba[..., :3]
@@ -2025,13 +2501,195 @@ def compute_normal_verification_metrics(
         bevel_dir_agree = 100.0
         curved_recall = 1.0
 
-    # Per-part 3D surface-form agreement across feature zones
-    c_kind = str(kind or "prop").strip().lower()
-    zones = _WEAPON_NORMAL_ZONES if c_kind in ("weapon", "firearm", "smg", "rifle", "pistol", "shotgun") else _GENERIC_NORMAL_ZONES
+    # ---- v2.7 Dual-Scale Macro-Form + +-2px Local Tolerance Field (strips weave/micro-texture & 1-2px billet jitter!) ----
+    ov_ys, ov_xs = np.where(overlap)
+    ox0, oy0 = int(ov_xs.min()), int(ov_ys.min())
+    ox1, oy1 = int(ov_xs.max()) + 1, int(ov_ys.max()) + 1
+    obw, obh = max(1, ox1 - ox0), max(1, oy1 - oy0)
+
+    sig_macro = max(1.5, min(3.0, float(max(obw, obh)) * 0.0032))
+    r_tol = max(1, min(2, int(round(float(max(obw, obh)) * 0.0030))))
+
+    def _norm3(x: np.ndarray, y: np.ndarray, z: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        l = np.sqrt(x * x + y * y + z * z + 1e-8)
+        return x / l, y / l, z / l
+
+    rnx_m, rny_m, rnz_m = _norm3(_gaussian_blur_2d(rnx, sig_macro), _gaussian_blur_2d(rny, sig_macro), _gaussian_blur_2d(rnz, sig_macro))
+    mnx_m, mny_m, mnz_m = _norm3(_gaussian_blur_2d(mnx, sig_macro), _gaussian_blur_2d(mny, sig_macro), _gaussian_blur_2d(mnz, sig_macro))
+    dot_macro = np.clip(rnx_m * mnx_m + rny_m * mny_m + rnz_m * mnz_m, -1.0, 1.0)
+    ang_macro = np.degrees(np.arccos(dot_macro))
+    ang_macro_tol = _min_filter_box(np.where(overlap, ang_macro, 180.0), radius=r_tol)
+
+    amt_ov = ang_macro_tol[overlap]
+    macro_tol_mean = float(np.mean(amt_ov))
+    macro_tol_med = float(np.median(amt_ov))
+    macro_tol_p90 = float(np.percentile(amt_ov, 90))
+    macro_tol_cos = float(np.mean(np.cos(np.radians(amt_ov))))
+    macro_tol_gt45_pct = float(np.mean(amt_ov > 45.0)) * 100.0
+    macro_p90 = float(np.percentile(ang_macro[overlap], 90))
+    panel4_red_mask = overlap & ((ang_deg > 40.0) | (ref_curved & ~mod_curved & (ang_deg > 22.0)))
+    panel4_red_pct = float(panel4_red_mask.sum()) / float(ov_px) * 100.0
+
+    # Strict 45-deg directional bevel agreement & opposite-sign vertical pitch flips on macro field
+    if int(ref_curved.sum()) >= 16:
+        rn_xy = np.hypot(rnx_m[ref_curved], rny_m[ref_curved])
+        mn_xy = np.hypot(mnx_m[ref_curved], mny_m[ref_curved])
+        valid_xy = (rn_xy > 0.15) & (mn_xy > 0.10)
+        if np.any(valid_xy):
+            cos_xy = (rnx_m[ref_curved] * mnx_m[ref_curved] + rny_m[ref_curved] * mny_m[ref_curved]) / (rn_xy * mn_xy + 1e-6)
+            strict_bevel_45 = float(np.mean(cos_xy[valid_xy] >= 0.7071)) * 100.0
+        else:
+            strict_bevel_45 = 100.0
+    else:
+        strict_bevel_45 = 100.0
+
+    pitch_flip_mask = overlap & (rny_m * mny_m < -0.04) & (np.abs(rny_m - mny_m) > 0.45)
+    pitch_sign_flip_pct = float(pitch_flip_mask.sum()) / float(ov_px) * 100.0
+
+    # Diagnostic Procrustes global normal-rotation bias (camera pose pitch/roll diagnostic)
+    global_bias_deg = 0.0
+    try:
+        step_sub = max(1, ov_px // 4000)
+        R_vec = np.stack([rnx[overlap][::step_sub], rny[overlap][::step_sub], rnz[overlap][::step_sub]], axis=1)
+        M_vec = np.stack([mnx[overlap][::step_sub], mny[overlap][::step_sub], mnz[overlap][::step_sub]], axis=1)
+        H_mat = M_vec.T @ R_vec
+        U_s, _S_s, Vt_s = np.linalg.svd(H_mat)
+        R_opt = Vt_s.T @ U_s.T
+        if np.linalg.det(R_opt) < 0:
+            Vt_s[-1, :] *= -1.0
+            R_opt = Vt_s.T @ U_s.T
+        global_bias_deg = float(np.degrees(np.arccos(np.clip((float(np.trace(R_opt)) - 1.0) * 0.5, -1.0, 1.0))))
+    except Exception:
+        global_bias_deg = 0.0
+
+    # Connected severe error hotspot clusters (`ang_macro_tol > 45 deg`)
+    severe_blob_mask = overlap & (ang_macro_tol > 45.0)
+    lbl_s, n_blobs = _label_components_4(severe_blob_mask)
+    top_hotspots: list[dict[str, Any]] = []
+    max_severe_cluster_pct = 0.0
+    severe_clusters_ge1pct = 0
+    if n_blobs > 0:
+        cnts_s = np.bincount(lbl_s.ravel())
+        blob_list: list[tuple[int, int]] = [(int(cnts_s[cid]), cid) for cid in range(1, n_blobs + 1) if int(cnts_s[cid]) >= 16]
+        blob_list.sort(reverse=True)
+        if blob_list:
+            max_severe_cluster_pct = float(blob_list[0][0]) / float(ov_px) * 100.0
+            severe_clusters_ge1pct = sum(1 for c_n, _ in blob_list if (float(c_n) / float(ov_px) * 100.0) >= 1.0)
+        for rank_idx, (c_n, cid) in enumerate(blob_list[:3], 1):
+            area_pct = float(c_n) / float(ov_px) * 100.0
+            if area_pct < 0.25:
+                continue
+            bm_c = lbl_s == cid
+            bys, bxs = np.where(bm_c)
+            hx0, hx1 = int(bxs.min()), int(bxs.max()) + 1
+            hy0, hy1 = int(bys.min()), int(bys.max()) + 1
+            u0_h = (hx0 - ox0) / float(obw)
+            u1_h = (hx1 - ox0) / float(obw)
+            v0_h = 1.0 - ((hy1 - oy0) / float(obh))
+            v1_h = 1.0 - ((hy0 - oy0) / float(obh))
+            r_ny_h = float(np.mean(rny_m[bm_c]))
+            m_ny_h = float(np.mean(mny_m[bm_c]))
+            r_nx_h = float(np.mean(rnx_m[bm_c]))
+            m_nx_h = float(np.mean(mnx_m[bm_c]))
+            h_mean = float(np.mean(ang_macro_tol[bm_c]))
+            r_dir = "upward" if r_ny_h > 0.20 else ("downward" if r_ny_h < -0.20 else ("right" if r_nx_h > 0.20 else ("left" if r_nx_h < -0.20 else "flat")))
+            m_dir = "upward" if m_ny_h > 0.20 else ("downward" if m_ny_h < -0.20 else ("right" if m_nx_h > 0.20 else ("left" if m_nx_h < -0.20 else "flat")))
+            summary_h = (
+                f"Hotspot #{rank_idx} u=[{u0_h:.2f}..{u1_h:.2f}] v=[{v0_h:.2f}..{v1_h:.2f}] "
+                f"({area_pct:.2f}% area, {h_mean:.0f}deg): REF {r_dir} (ny={r_ny_h:+.2f}) vs MOD {m_dir} (ny={m_ny_h:+.2f})"
+            )
+            top_hotspots.append({
+                "rank": rank_idx,
+                "area_px": c_n,
+                "area_pct": round(area_pct, 2),
+                "mean_err_deg": round(h_mean, 1),
+                "bbox_px": [hx0, hy0, hx1, hy1],
+                "bbox_uv": [round(u0_h, 3), round(v0_h, 3), round(u1_h, 3), round(v1_h, 3)],
+                "ref_mean_ny": round(r_ny_h, 3),
+                "mod_mean_ny": round(m_ny_h, 3),
+                "summary": summary_h,
+            })
+
+    # 6x6 localized tile hotspot grid on `ang_macro_tol` (min tile area >= 0.8% of overlap)
+    worst_tile_mean = macro_tol_mean
+    worst_tile_gt45 = macro_tol_gt45_pct
+    tiles_gt30 = 0
+    tile_min_px = max(40, int(round(ov_px * 0.008)))
+    for gy in range(6):
+        for gx in range(6):
+            tx0 = ox0 + int(gx * obw / 6)
+            tx1 = ox0 + int((gx + 1) * obw / 6)
+            ty0 = oy0 + int(gy * obh / 6)
+            ty1 = oy0 + int((gy + 1) * obh / 6)
+            tm = overlap[ty0:ty1, tx0:tx1]
+            if int(tm.sum()) < tile_min_px:
+                continue
+            ta = ang_macro_tol[ty0:ty1, tx0:tx1][tm]
+            t_mean = float(np.mean(ta))
+            t_gt45 = float(np.mean(ta > 45.0)) * 100.0
+            if t_mean > worst_tile_mean:
+                worst_tile_mean = t_mean
+            if t_gt45 > worst_tile_gt45:
+                worst_tile_gt45 = t_gt45
+            if t_mean > 30.0:
+                tiles_gt30 += 1
+
+    # Per-map adaptive interior 3D normal-crease alignment (`||grad(N_macro)||` strictly inside silhouette!)
+    erode_c = max(3, min(6, int(round(float(min(obw, obh)) * 0.012))))
+    m_in = _erode_mask_n(overlap, erode_c)
+
+    def _nrm_grad_mag(nx_a: np.ndarray, ny_a: np.ndarray, nz_a: np.ndarray) -> np.ndarray:
+        return np.sqrt(
+            np.diff(nx_a, axis=1, prepend=nx_a[:, :1]) ** 2
+            + np.diff(nx_a, axis=0, prepend=nx_a[:1, :]) ** 2
+            + np.diff(ny_a, axis=1, prepend=ny_a[:, :1]) ** 2
+            + np.diff(ny_a, axis=0, prepend=ny_a[:1, :]) ** 2
+            + np.diff(nz_a, axis=1, prepend=nz_a[:, :1]) ** 2
+            + np.diff(nz_a, axis=0, prepend=nz_a[:1, :]) ** 2
+        )
+
+    gr_in = _nrm_grad_mag(rnx_m, rny_m, rnz_m)
+    gm_in = _nrm_grad_mag(mnx_m, mny_m, mnz_m)
+    in_px = int(m_in.sum())
+    crease_applicable = False
+    interior_crease_f1: float | None = None
+    interior_crease_prec: float | None = None
+    interior_crease_rec: float | None = None
+    crease_err_mean_deg: float | None = None
+    er_mask = np.zeros_like(overlap, dtype=bool)
+    em_mask = np.zeros_like(overlap, dtype=bool)
+    if in_px >= 64:
+        ref_thr_c = max(0.035, float(np.percentile(gr_in[m_in], 88)))
+        mod_thr_c = max(0.035, float(np.percentile(gm_in[m_in], 88)))
+        er_mask = m_in & (gr_in >= ref_thr_c)
+        em_mask = m_in & (gm_in >= mod_thr_c)
+        ref_c_px = int(er_mask.sum())
+        if ref_c_px >= max(60, int(round(0.015 * in_px))):
+            crease_err_mean = float(np.mean(ang_macro_tol[er_mask]))
+            crease_err_mean_deg = round(crease_err_mean, 2)
+            # Only apply the interior 3D crease gate when ref creases correspond to real macro 3D geometry
+            # (i.e., either the model itself has interior creases OR the model macro normals genuinely disagree
+            # along the ref creases > 15 deg). Prevents smooth curved domes with localized zero-mean stamped/embossed
+            # texture relief (where macro_tol error is ~0.2 deg) from falsely failing!
+            has_macro_crease_signal = (int(em_mask.sum()) >= max(30, int(round(0.008 * in_px)))) or (crease_err_mean > 15.0)
+            if has_macro_crease_signal:
+                crease_applicable = True
+                tol_c = max(3, min(8, int(round(float(max(obw, obh)) * 0.012))))
+                er_d = _dilate_box(er_mask, radius=tol_c)
+                em_d = _dilate_box(em_mask, radius=tol_c)
+                c_prec = float((em_mask & er_d).sum()) / float(max(int(em_mask.sum()), 1))
+                c_rec = float((er_mask & em_d).sum()) / float(max(ref_c_px, 1))
+                c_f1 = (2.0 * c_prec * c_rec) / max(c_prec + c_rec, 1e-6)
+                interior_crease_prec = round(c_prec, 3)
+                interior_crease_rec = round(c_rec, 3)
+                interior_crease_f1 = round(c_f1, 3)
+
+    # Per-part 3D surface-form agreement across genre-aware feature zones
+    zones, is_weapon_zones = _resolve_normal_zones_for_kind(kind)
     part_audits: list[dict[str, Any]] = []
-    mismatch_hints: list[str] = []
+    mismatch_hints: list[str] = [h["summary"] for h in top_hotspots]
     for pid, plbl, fx0, fy0, fx1, fy1 in zones:
-        if c_kind in ("weapon", "firearm", "smg", "rifle", "pistol", "shotgun") and facing_right is False:
+        if is_weapon_zones and facing_right is False:
             ux0, ux1 = 1.0 - fx1, 1.0 - fx0
         else:
             ux0, ux1 = fx0, fx1
@@ -2048,14 +2706,16 @@ def compute_normal_verification_metrics(
         r_form = _classify_normal_surface_form(rnx[zy0:zy1, zx0:zx1], rny[zy0:zy1, zx0:zx1], rnz[zy0:zy1, zx0:zx1], zm)
         m_form = _classify_normal_surface_form(mnx[zy0:zy1, zx0:zx1], mny[zy0:zy1, zx0:zx1], mnz[zy0:zy1, zx0:zx1], zm)
         z_ang = float(np.mean(ang_deg[zy0:zy1, zx0:zx1][zm]))
+        z_ang_tol = float(np.mean(ang_macro_tol[zy0:zy1, zx0:zx1][zm]))
+        z_gt45 = float(np.mean(ang_macro_tol[zy0:zy1, zx0:zx1][zm] > 45.0)) * 100.0
         z_cos = float(np.mean(dot[zy0:zy1, zx0:zx1][zm]))
-        z_match = (r_form["surface_form"] == m_form["surface_form"]) or (z_ang <= 22.0)
+        z_match = ((r_form["surface_form"] == m_form["surface_form"]) or (z_ang_tol <= 18.0)) and (z_gt45 <= 12.0)
         hint = ""
         if r_form["surface_form"] in ("horizontal_cylinder", "vertical_curved_ergonomic", "beveled_faceted") and m_form["surface_form"] == "flat_planar":
             hint = f"{pid}: 3D asset is flat_planar (err={z_ang:.1f}deg) vs ref {r_form['surface_form']} — add true curvature/chamfers!"
             mismatch_hints.append(hint)
-        elif z_ang > 28.0:
-            hint = f"{pid}: high 3D normal error {z_ang:.1f}deg (model={m_form['surface_form']} vs ref={r_form['surface_form']})"
+        elif not z_match or z_ang_tol > 24.0 or z_gt45 > 12.0:
+            hint = f"{pid}: localized 3D form mismatch (macro_tol={z_ang_tol:.1f}deg, >45deg={z_gt45:.1f}%, model={m_form['surface_form']} vs ref={r_form['surface_form']})"
             mismatch_hints.append(hint)
         part_audits.append({
             "part_id": pid,
@@ -2065,11 +2725,18 @@ def compute_normal_verification_metrics(
             "model_form": m_form["surface_form"],
             "form_match": bool(z_match),
             "angular_err_deg": round(z_ang, 2),
+            "macro_tol_angular_err_deg": round(z_ang_tol, 2),
+            "macro_tol_gt45_pct": round(z_gt45, 1),
             "cosine_sim": round(z_cos, 4),
             "ref_curved_frac": r_form["curved_frac"],
             "model_curved_frac": m_form["curved_frac"],
             "hint": hint,
         })
+
+    if global_bias_deg > 10.0:
+        mismatch_hints.append(
+            f"Global normal-rotation bias={global_bias_deg:.1f}deg — verify camera pose pitch/roll via `vforge verify-ref --solve-pose`."
+        )
 
     flat_box_defect = bool(
         ref_curved_frac >= 0.18
@@ -2079,14 +2746,43 @@ def compute_normal_verification_metrics(
             or (curved_recall < 0.20 and curved_ang_err > 38.0)
         )
     )
-    # Use median angular error (robust to 1px Picatinny/slot edge spikes & small solver pitch delta) + curved coverage
+    # Single-tile edge-noise guard: keep strict 26.0 deg cutoff whenever ANY real hotspot/global drift exists,
+    # and relax to 28.5 deg ONLY when global 3D form is already razor-tight (<=15 deg mean, <=1.0% severe,
+    # <=0.5% max blob, <=10% worst-tile severe, 0 hotspots) to avoid wasting 5+ iterations on +/-0.5 deg NB3 edge noise!
+    tile_mean_limit = (
+        28.5
+        if (
+            macro_tol_mean <= 15.0
+            and macro_tol_gt45_pct <= 1.0
+            and max_severe_cluster_pct <= 0.5
+            and worst_tile_gt45 <= 10.0
+            and severe_clusters_ge1pct == 0
+        )
+        else 26.0
+    )
+    localized_3d_defect = bool(
+        max_severe_cluster_pct > 1.0
+        or macro_tol_gt45_pct > 2.5
+        or worst_tile_gt45 > 15.0
+        or worst_tile_mean > tile_mean_limit
+        or pitch_sign_flip_pct > 6.0
+        or (
+            crease_applicable
+            and interior_crease_f1 is not None
+            and interior_crease_f1 < 0.48
+            and (crease_err_mean_deg is None or crease_err_mean_deg > 15.0)
+        )
+    )
+    # v2.7 Strict Localized 3D Form Gate: eliminates false-greens on localized 60+ deg red bands while staying jitter-immune on clean billet weapons!
     pass_3d_form = bool(
-        med_ang <= 22.0
-        and mean_ang <= 28.5
-        and mean_cos >= 0.82
+        macro_tol_mean <= 20.0
+        and macro_tol_med <= 16.0
+        and macro_tol_p90 <= 32.0
+        and macro_tol_cos >= 0.90
         and curved_ratio >= 0.45
         and bevel_dir_agree >= 70.0
         and not flat_box_defect
+        and not localized_3d_defect
     )
 
     result: dict[str, Any] = {
@@ -2098,6 +2794,26 @@ def compute_normal_verification_metrics(
         "normal_p90_angular_err_deg": round(p90_ang, 2),
         "normal_within_20deg_pct": round(within_20, 1),
         "normal_within_30deg_pct": round(within_30, 1),
+        "macro_p90_angular_err_deg": round(macro_p90, 2),
+        "macro_tol_mean_deg": round(macro_tol_mean, 2),
+        "macro_tol_med_deg": round(macro_tol_med, 2),
+        "macro_tol_p90_deg": round(macro_tol_p90, 2),
+        "macro_tol_cos": round(macro_tol_cos, 4),
+        "macro_tol_severe_gt45_pct": round(macro_tol_gt45_pct, 2),
+        "panel4_red_defect_pct": round(panel4_red_pct, 2),
+        "max_severe_cluster_pct": round(max_severe_cluster_pct, 2),
+        "severe_clusters_ge1pct": int(severe_clusters_ge1pct),
+        "worst_tile_macro_tol_mean_deg": round(worst_tile_mean, 2),
+        "worst_tile_macro_tol_gt45_pct": round(worst_tile_gt45, 1),
+        "tiles_macro_tol_gt30_count": int(tiles_gt30),
+        "strict_bevel_dir_45_pct": round(strict_bevel_45, 1),
+        "pitch_sign_flip_pct": round(pitch_sign_flip_pct, 2),
+        "global_normal_bias_deg": round(global_bias_deg, 2),
+        "interior_crease_applicable": bool(crease_applicable),
+        "interior_crease_f1": interior_crease_f1,
+        "interior_crease_precision": interior_crease_prec,
+        "interior_crease_recall": interior_crease_rec,
+        "top_hotspots": top_hotspots,
         "ref_curved_frac": round(ref_curved_frac, 3),
         "model_curved_frac": round(mod_curved_frac, 3),
         "curved_coverage_ratio": round(curved_ratio, 3),
@@ -2105,9 +2821,10 @@ def compute_normal_verification_metrics(
         "curved_recall": round(curved_recall, 3),
         "bevel_direction_agreement_pct": round(bevel_dir_agree, 1),
         "flat_box_defect": flat_box_defect,
+        "localized_3d_defect": localized_3d_defect,
         "pass_3d_form": pass_3d_form,
         "per_part_normal_audit": part_audits,
-        "mismatch_hints": mismatch_hints,
+        "mismatch_hints": mismatch_hints[:12],
     }
     if return_arrays:
         result["_arrays"] = {
@@ -2117,10 +2834,163 @@ def compute_normal_verification_metrics(
             "ref_mask": r_mask,
             "model_mask": placed_mask,
             "ang_deg": ang_deg,
+            "ang_macro_tol": ang_macro_tol,
             "ref_curved": ref_curved,
             "mod_curved": mod_curved,
+            "ref_creases": er_mask,
+            "mod_creases": em_mask,
         }
     return result
+
+
+def compute_depth_verification_metrics(
+    ref_depth_or_normal_img: Any,
+    model_depth_or_normal_rgba: Any,
+    *,
+    ref_mask: np.ndarray | None = None,
+    ref_bbox: tuple[int, int, int, int] | None = None,
+    core_shift_px: tuple[int, int] = (0, 0),
+    depth_source: str = "nanobanana",
+    return_arrays: bool = False,
+) -> dict[str, Any]:
+    """Compare 3D asset relief height/Z-depth against Reference Depth/Height map using planar-detrended affine fit.
+
+    - When `depth_source == "integrated_from_nanobanana_normal"`, integrates BOTH the reference normal map and
+      the model camera normal map with identical Mirror-DCT Poisson integration so pure normal-integrated targets
+      never false-fail on occlusion step-jumps!
+    - When `depth_source == "nanobanana"` (external/fused depth), compares Blender's rendered linear Z-depth map
+      directly against the reference depth map.
+    """
+    is_integrated_pair = (str(depth_source or "").strip().lower() == "integrated_from_nanobanana_normal")
+
+    ref_rgba = _load_image_rgba(ref_depth_or_normal_img)
+    rh, rw = ref_rgba.shape[:2]
+    if ref_mask is not None:
+        r_mask = ref_mask.astype(bool)
+        if r_mask.shape != (rh, rw):
+            m_tmp = np.zeros((r_mask.shape[0], r_mask.shape[1], 4), dtype=np.uint8)
+            m_tmp[..., 3] = np.where(r_mask, 255, 0).astype(np.uint8)
+            r_mask = _resize_rgba(m_tmp, rw, rh)[..., 3] > 128
+    else:
+        r_mask = _extract_normal_map_mask(ref_rgba[..., :3]) if is_integrated_pair else (ref_rgba[..., 0] > 10)
+
+    eff_bbox = tuple(int(v) for v in ref_bbox) if ref_bbox is not None else _mask_bbox(r_mask)
+    mod_rgba = _load_image_rgba(model_depth_or_normal_rgba)
+    bg_fill = (128, 128, 255) if is_integrated_pair else (0, 0, 0)
+    placed_canvas, placed_mask = place_tight_bbox_on_canvas(mod_rgba, (rw, rh), eff_bbox, bg_rgb=bg_fill)
+    placed_rgb = _load_image_rgba(placed_canvas)[..., :3]
+    dx_s, dy_s = int(core_shift_px[0]), int(core_shift_px[1])
+    placed_rgb, placed_mask = _shift_canvas_and_mask(placed_rgb, placed_mask, dx_s, dy_s, fill_rgb=bg_fill)
+
+    overlap_raw = r_mask & placed_mask
+    overlap = _erode_mask_1px(overlap_raw)
+    if int(overlap.sum()) < 40:
+        overlap = overlap_raw
+    ov_px = int(overlap.sum())
+    if ov_px < 24:
+        return {"available": False, "overlap_px": ov_px, "reason": "Insufficient overlapping foreground pixels for depth audit."}
+
+    if is_integrated_pair:
+        rnx, rny, rnz = _decode_opengl_normal_rgb(ref_rgba[..., :3])
+        mnx, mny, mnz = _decode_opengl_normal_rgb(placed_rgb)
+        zr = _integrate_normal_mirror_dct(rnx, rny, rnz, overlap)
+        zm = _integrate_normal_mirror_dct(mnx, mny, mnz, overlap)
+    else:
+        zr = ref_rgba[..., 0].astype(np.float32) / 255.0
+        zm = placed_rgb[..., 0].astype(np.float32) / 255.0
+
+    ys, xs = np.where(overlap)
+    ox0, oy0 = int(xs.min()), int(ys.min())
+    ox1, oy1 = int(xs.max()) + 1, int(ys.max()) + 1
+    obw, obh = max(1, ox1 - ox0), max(1, oy1 - oy0)
+
+    zr_v = zr[overlap].astype(np.float64)
+    zm_v = zm[overlap].astype(np.float64)
+    zr_span = max(float(np.percentile(zr_v, 95) - np.percentile(zr_v, 5)), 1e-4)
+    zm_span = max(float(np.percentile(zm_v, 95) - np.percentile(zm_v, 5)), 1e-4)
+
+    # Pure affine correlation
+    corr_affine = float(np.corrcoef(zr_v, zm_v)[0, 1]) if (float(np.std(zr_v)) > 1e-6 and float(np.std(zm_v)) > 1e-6) else 0.0
+
+    # Planar-detrended affine fit: zr ~= a * zm + bx * xn + by * yn + c (enforcing a > 0!)
+    xn = (xs.astype(np.float64) - 0.5 * (ox0 + ox1)) / float(obw)
+    yn = (ys.astype(np.float64) - 0.5 * (oy0 + oy1)) / float(obh)
+    A = np.column_stack([zm_v, xn, yn, np.ones_like(zm_v)])
+    try:
+        coef, _, _, _ = np.linalg.lstsq(A, zr_v, rcond=None)
+        a_fit, bx_fit, by_fit, c_fit = float(coef[0]), float(coef[1]), float(coef[2]), float(coef[3])
+    except Exception:
+        a_fit, bx_fit, by_fit, c_fit = 1.0, 0.0, 0.0, 0.0
+
+    if a_fit <= 0.0:
+        # Never allow an inverted depth fit to appear correlated!
+        a_eff = 0.0
+        z_fit_v = bx_fit * xn + by_fit * yn + c_fit
+        corr_det = min(0.0, corr_affine)
+    else:
+        a_eff = a_fit
+        z_fit_v = a_eff * zm_v + bx_fit * xn + by_fit * yn + c_fit
+        corr_det = float(np.corrcoef(zr_v, z_fit_v)[0, 1]) if (float(np.std(zr_v)) > 1e-6 and float(np.std(z_fit_v)) > 1e-6) else 0.0
+
+    err_v = np.abs(zr_v - z_fit_v) / zr_span
+    det_mae = float(np.mean(err_v))
+    det_p90 = float(np.percentile(err_v, 90))
+    # Protrusion relief amplitude scale ratio (model relief span / reference relief span for integrated pairs)
+    scale_ratio = float(zm_span / zr_span) if is_integrated_pair else (float(1.0 / max(a_eff, 1e-4)) if a_eff > 1e-3 else 0.0)
+
+    # Worst 6x6 tile detrended depth MAE
+    err_map = np.zeros((rh, rw), dtype=np.float32)
+    err_map[overlap] = err_v.astype(np.float32)
+    worst_tile_mae = det_mae
+    t_min_px = max(40, int(round(ov_px * 0.008)))
+    for gy in range(6):
+        for gx in range(6):
+            tx0 = ox0 + int(gx * obw / 6)
+            tx1 = ox0 + int((gx + 1) * obw / 6)
+            ty0 = oy0 + int(gy * obh / 6)
+            ty1 = oy0 + int((gy + 1) * obh / 6)
+            tm = overlap[ty0:ty1, tx0:tx1]
+            if int(tm.sum()) < t_min_px:
+                continue
+            tm_mae = float(np.mean(err_map[ty0:ty1, tx0:tx1][tm]))
+            if tm_mae > worst_tile_mae:
+                worst_tile_mae = tm_mae
+
+    if is_integrated_pair:
+        # Normal-integrated height is derived from the same normal map already audited directly;
+        # thin/flat orthographic silhouettes experience Poisson boundary drift, so keep pass_depth advisory.
+        pass_depth = bool(a_fit > 0.0 and corr_det >= 0.55)
+    else:
+        pass_depth = bool(a_fit > 0.0 and corr_det >= 0.85 and det_p90 <= 0.22)
+
+    out: dict[str, Any] = {
+        "available": True,
+        "depth_source": str(depth_source or ""),
+        "is_independent_depth": not is_integrated_pair,
+        "mode": "integrated_normal_height" if is_integrated_pair else "camera_z_depth",
+        "overlap_px": ov_px,
+        "depth_affine_corr": round(corr_affine, 4),
+        "depth_detrended_corr": round(corr_det, 4),
+        "depth_detrended_mae": round(det_mae, 4),
+        "depth_detrended_p90_err": round(det_p90, 4),
+        "depth_protrusion_scale_ratio": round(scale_ratio, 3),
+        "depth_worst_tile_mae": round(worst_tile_mae, 4),
+        "pass_depth_relief": pass_depth,
+    }
+    if return_arrays:
+        def _to_u8(z_a: np.ndarray) -> np.ndarray:
+            lo_z = float(np.percentile(z_a[overlap], 2))
+            hi_z = float(np.percentile(z_a[overlap], 98))
+            zn = np.clip((z_a - lo_z) / max(hi_z - lo_z, 1e-4), 0.0, 1.0)
+            return np.where(overlap, np.clip(18.0 + zn * 232.0 + 0.5, 0, 255), 0).astype(np.uint8)
+
+        out["_arrays"] = {
+            "ref_depth_u8": _to_u8(zr),
+            "mod_depth_u8": _to_u8(zm),
+            "err_map": err_map,
+            "overlap": overlap,
+        }
+    return out
 
 
 def compose_4panel_normal_diff(
@@ -2132,9 +3002,17 @@ def compose_4panel_normal_diff(
     ref_bbox: tuple[int, int, int, int] | None = None,
     core_shift_px: tuple[int, int] = (0, 0),
     title: str = "3D ASSET NORMAL AUDIT (MODEL CAMERA-SPACE NORMAL vs REF NB3 NORMAL)",
+    ref_depth_img: Any | None = None,
+    model_depth_rgba: Any | None = None,
+    depth_metrics: dict[str, Any] | None = None,
+    depth_source: str = "integrated_from_nanobanana_normal",
 ) -> Any:
-    """Compose a 4-panel 3D Asset Normal Comparison strip:
-    1. Reference NB3 Normal | 2. 3D Asset Camera Normal | 3. Angular Error Heatmap | 4. Bevel/Curve Agreement.
+    """Compose the v2.7 3D Asset Normal & Depth Verification Sheet (1-row 4-panel OR 2-row 8-panel when depth is available).
+
+    Row 1:
+      1. Reference NB3 Normal | 2. 3D Asset Camera Normal | 3. Angular Error Heatmap (+ numbered red hotspot boxes) | 4. Curve Agreement
+    Row 2 (v2.7 — automatically rendered whenever depth/height comparison runs):
+      5. Ref 3D Height/Depth | 6. Model Z-Depth/Height | 7. Detrended Depth Error Heatmap | 8. Interior 3D Crease Overlay
     """
     calc = compute_normal_verification_metrics(
         ref_normal_img,
@@ -2155,6 +3033,8 @@ def compose_4panel_normal_diff(
     ang = arrs["ang_deg"]
     ref_c = arrs["ref_curved"]
     mod_c = arrs["mod_curved"]
+    er_cr = arrs.get("ref_creases")
+    em_cr = arrs.get("mod_creases")
     h, w = ref_rgb.shape[:2]
 
     # Panel 3: 3D Angular Error Heatmap (0 deg=navy, 15 deg=cyan, 30 deg=yellow, 60+ deg=bright red)
@@ -2166,40 +3046,113 @@ def compose_4panel_normal_diff(
     heat[ov, 0] = r_ch[ov].astype(np.uint8)
     heat[ov, 1] = g_ch[ov].astype(np.uint8)
     heat[ov, 2] = b_ch[ov].astype(np.uint8)
-    # Show non-overlapping silhouette edges in muted gray
     sil_only = (arrs["ref_mask"] ^ arrs["model_mask"]) & ~ov
     heat[sil_only] = (55, 62, 78)
 
+    # Draw numbered hotspot repair boxes directly on Panel 3 array
+    m_use = normal_metrics if normal_metrics.get("available") else calc
+    hotspots = list(m_use.get("top_hotspots") or calc.get("top_hotspots") or [])
+    for hs in hotspots[:3]:
+        bpx = hs.get("bbox_px")
+        if isinstance(bpx, list) and len(bpx) == 4:
+            hx0, hy0, hx1, hy1 = [max(0, int(v)) for v in bpx]
+            hx1 = min(w - 1, max(hx0, hx1 - 1))
+            hy1 = min(h - 1, max(hy0, hy1 - 1))
+            box_c = (255, 230, 40) if int(hs.get("rank", 1)) > 1 else (255, 60, 60)
+            for bw_i in range(2):
+                heat[max(0, hy0 - bw_i), hx0 : hx1 + 1] = box_c
+                heat[min(h - 1, hy1 + bw_i), hx0 : hx1 + 1] = box_c
+                heat[hy0 : hy1 + 1, max(0, hx0 - bw_i)] = box_c
+                heat[hy0 : hy1 + 1, min(w - 1, hx1 + bw_i)] = box_c
+
     # Panel 4: Bevel/Curve Agreement (Green=curved match, Blue=flat match, Yellow=moderate err, RED=flat-box/wrong bevel!)
     agree = np.full((h, w, 3), (18, 22, 32), dtype=np.uint8)
-    agree[ov & ~ref_c & (ang <= 25.0)] = (72, 130, 215)       # Flat aligned (steel blue)
-    agree[ov & ref_c & mod_c & (ang <= 25.0)] = (34, 197, 94) # Curved/bevel aligned (emerald green)
-    agree[ov & (ang > 25.0) & (ang <= 40.0)] = (245, 190, 35) # Moderate normal error (amber)
-    agree[ov & ((ang > 40.0) | (ref_c & ~mod_c & (ang > 22.0)))] = (239, 58, 68)  # Severe curve/flat-box mismatch (RED)
+    agree[ov & ~ref_c & (ang <= 25.0)] = (72, 130, 215)
+    agree[ov & ref_c & mod_c & (ang <= 25.0)] = (34, 197, 94)
+    agree[ov & (ang > 25.0) & (ang <= 40.0)] = (245, 190, 35)
+    agree[ov & ((ang > 40.0) | (ref_c & ~mod_c & (ang > 22.0)))] = (239, 58, 68)
     agree[sil_only] = (55, 62, 78)
 
-    panels = [
+    row1_panels = [
         ("1. REF NB3 NORMAL (TARGET 3D FORM)", ref_rgb),
         ("2. 3D ASSET CAMERA NORMAL (ACTUAL MESH)", mod_rgb),
-        ("3. 3D NORMAL ERROR (BLUE=0 / YEL=30 / RED=60+)", heat),
-        ("4. CURVE AGREEMENT (GRN=CURVE OK / RED=FLAT/WRONG)", agree),
+        ("3. 3D NORMAL ERROR + HOTSPOTS (RED=60+)", heat),
+        ("4. CURVE AGREEMENT (GRN=OK / RED=WRONG)", agree),
     ]
+
+    # Optional Row 2 (v2.7 Depth + Interior 3D Crease Overlay)
+    row2_panels: list[tuple[str, np.ndarray]] = []
+    d_calc: dict[str, Any] = {}
+    if ref_depth_img is not None and model_depth_rgba is not None:
+        d_calc = compute_depth_verification_metrics(
+            ref_depth_img,
+            model_depth_rgba,
+            ref_mask=arrs["ref_mask"],
+            ref_bbox=ref_bbox,
+            core_shift_px=core_shift_px,
+            depth_source=depth_source,
+            return_arrays=True,
+        )
+    elif isinstance(depth_metrics, dict) and depth_metrics.get("available"):
+        # Compute integrated normal height visualization automatically from the normal pair
+        d_calc = compute_depth_verification_metrics(
+            ref_normal_img,
+            model_normal_rgba,
+            ref_mask=arrs["ref_mask"],
+            ref_bbox=ref_bbox,
+            core_shift_px=core_shift_px,
+            depth_source="integrated_from_nanobanana_normal",
+            return_arrays=True,
+        )
+
+    if d_calc.get("available") and d_calc.get("_arrays"):
+        da = d_calc["_arrays"]
+        d_ov = da["overlap"]
+        r_dep_rgb = np.repeat(da["ref_depth_u8"][..., None], 3, axis=2)
+        m_dep_rgb = np.repeat(da["mod_depth_u8"][..., None], 3, axis=2)
+        de = np.clip(da["err_map"] / 0.30, 0.0, 1.0)
+        d_heat = np.full((h, w, 3), (18, 22, 32), dtype=np.uint8)
+        d_heat[d_ov, 0] = np.clip(np.where(de[d_ov] < 0.5, 24.0 + 460.0 * de[d_ov], 255.0), 0, 255).astype(np.uint8)
+        d_heat[d_ov, 1] = np.clip(np.where(de[d_ov] < 0.5, 190.0, 220.0 - 380.0 * (de[d_ov] - 0.5)), 0, 255).astype(np.uint8)
+        d_heat[d_ov, 2] = np.clip(np.where(de[d_ov] < 0.4, 220.0 - 400.0 * de[d_ov], 30.0), 0, 255).astype(np.uint8)
+
+        # Panel 8: Interior 3D Crease Overlay (RED=Ref Missing, CYAN=Model Extra, GREEN=Matched 3D Crease)
+        cr_vis = np.full((h, w, 3), (18, 22, 32), dtype=np.uint8)
+        cr_vis[ov] = (34, 42, 56)
+        if er_cr is not None and em_cr is not None:
+            tol_vis = max(2, min(5, int(round(max(h, w) * 0.006))))
+            er_d = _dilate_box(er_cr, radius=tol_vis)
+            em_d = _dilate_box(em_cr, radius=tol_vis)
+            cr_vis[er_cr & ~em_d] = (239, 68, 68)
+            cr_vis[em_cr & ~er_d] = (34, 211, 238)
+            cr_vis[(er_cr & em_d) | (em_cr & er_d)] = (34, 197, 94)
+
+        row2_panels = [
+            ("5. REF 3D HEIGHT / DEPTH", r_dep_rgb),
+            ("6. MODEL CAMERA Z-DEPTH / HEIGHT", m_dep_rgb),
+            ("7. DETRENDED DEPTH ERROR (RED=30%+)", d_heat),
+            ("8. INTERIOR 3D CREASES (GRN=OK RED=REF)", cr_vis),
+        ]
+
+    d_use = depth_metrics if (isinstance(depth_metrics, dict) and depth_metrics.get("available")) else d_calc
     tw = 420
-    th = max(180, min(380, int(round(tw * (h / max(w, 1))))))
+    th = max(180, min(360, int(round(tw * (h / max(w, 1))))))
     gap = 10
-    hdr_h = 54
+    hdr_h = 68
     lbl_h = 24
     pad = 12
+    n_rows = 2 if row2_panels else 1
     cw = pad * 2 + tw * 4 + gap * 3
-    ch = hdr_h + pad * 2 + lbl_h + th
+    ch = hdr_h + pad * 2 + n_rows * (lbl_h + th) + (gap if n_rows == 2 else 0)
 
     if Image is None:
         canvas = np.full((ch, cw, 3), (14, 19, 30), dtype=np.uint8)
-        for idx, (_lbl, parr) in enumerate(panels):
-            px0 = pad + idx * (tw + gap)
-            py0 = hdr_h + pad + lbl_h
-            rs = _resize_rgba(_load_image_rgba(parr), tw, th)[..., :3]
-            canvas[py0 : py0 + th, px0 : px0 + tw] = rs
+        for r_idx, r_panels in enumerate([row1_panels] + ([row2_panels] if row2_panels else [])):
+            for idx, (_lbl, parr) in enumerate(r_panels):
+                px0 = pad + idx * (tw + gap)
+                py0 = hdr_h + pad + r_idx * (lbl_h + th + gap) + lbl_h
+                rs = _resize_rgba(_load_image_rgba(parr), tw, th)[..., :3]
+                canvas[py0 : py0 + th, px0 : px0 + tw] = rs
         return canvas
 
     im_out = Image.new("RGB", (cw, ch), (14, 19, 30))
@@ -2207,32 +3160,287 @@ def compose_4panel_normal_diff(
     f_h = _load_pil_font(15, bold=True)
     f_s = _load_pil_font(11, bold=False)
     draw.rectangle([0, 0, cw, hdr_h], fill=(24, 33, 49))
-    m_use = normal_metrics if normal_metrics.get("available") else calc
-    status_tag = "PASS 3D FORM" if m_use.get("pass_3d_form") else ("FAIL: FLAT-BOX DEFECT" if m_use.get("flat_box_defect") else "FAIL 3D FORM")
-    status_col = (74, 222, 128) if m_use.get("pass_3d_form") else (248, 113, 113)
-    draw.text((pad, 7), f"{title}  [{status_tag}]", fill=status_col, font=f_h)
-    sub_line = (
-        f"mean_err={m_use.get('normal_mean_angular_err_deg', 0):.1f}deg | cos_sim={m_use.get('normal_cosine_sim', 0):.3f} | "
-        f"within20={m_use.get('normal_within_20deg_pct', 0):.0f}% | curved_ref={m_use.get('ref_curved_frac', 0)*100:.0f}% vs "
-        f"model={m_use.get('model_curved_frac', 0)*100:.0f}% (ratio={m_use.get('curved_coverage_ratio', 0):.2f}) | "
-        f"bevel_dir_agree={m_use.get('bevel_direction_agreement_pct', 0):.0f}%"
+    if m_use.get("pass_3d_form"):
+        status_tag = "PASS 3D FORM"
+        status_col = (74, 222, 128)
+    elif m_use.get("flat_box_defect"):
+        status_tag = "FAIL: FLAT-BOX DEFECT"
+        status_col = (248, 113, 113)
+    elif m_use.get("localized_3d_defect"):
+        status_tag = "FAIL: LOCALIZED 3D FORM DEFECT"
+        status_col = (248, 113, 113)
+    else:
+        status_tag = "FAIL 3D FORM"
+        status_col = (248, 113, 113)
+    draw.text((pad, 6), f"{title}  [{status_tag}]", fill=status_col, font=f_h)
+    sub_line1 = (
+        f"LP_tol: mean={m_use.get('macro_tol_mean_deg', m_use.get('normal_mean_angular_err_deg', 0)):.1f}deg | "
+        f"p90={m_use.get('macro_tol_p90_deg', m_use.get('normal_p90_angular_err_deg', 0)):.1f}deg | "
+        f"cos={m_use.get('macro_tol_cos', m_use.get('normal_cosine_sim', 0)):.3f} | "
+        f">45deg={m_use.get('macro_tol_severe_gt45_pct', 0):.2f}% | "
+        f"max_blob={m_use.get('max_severe_cluster_pct', 0):.2f}% | "
+        f"worst_tile={m_use.get('worst_tile_macro_tol_gt45_pct', 0):.1f}% | "
+        f"pitch_flip={m_use.get('pitch_sign_flip_pct', 0):.1f}%"
     )
-    draw.text((pad, 30), sub_line, fill=(203, 213, 225), font=f_s)
-    for idx, (plbl, parr) in enumerate(panels):
-        px0 = pad + idx * (tw + gap)
-        py0 = hdr_h + pad
-        draw.rectangle([px0 - 1, py0 - 1, px0 + tw + 1, py0 + lbl_h + th + 1], outline=(56, 70, 94), width=1)
-        draw.rectangle([px0, py0, px0 + tw, py0 + lbl_h], fill=(30, 41, 59))
-        draw.text((px0 + 6, py0 + 5), plbl, fill=(34, 211, 238), font=f_s)
-        pim = Image.fromarray(parr, mode="RGB")
-        sc_p = min(tw / max(pim.width, 1), th / max(pim.height, 1))
-        nw = max(1, int(round(pim.width * sc_p)))
-        nh = max(1, int(round(pim.height * sc_p)))
-        rs = pim.resize((nw, nh), Image.Resampling.LANCZOS)
-        tile_bg = Image.new("RGB", (tw, th), (10, 14, 22))
-        tile_bg.paste(rs, ((tw - nw) // 2, (th - nh) // 2))
-        im_out.paste(tile_bg, (px0, py0 + lbl_h))
+    cr_f1 = m_use.get("interior_crease_f1")
+    cr_txt = f"crease_F1={cr_f1:.3f}" if cr_f1 is not None else "crease_F1=n/a"
+    d_txt = (
+        f" | depth_corr={d_use.get('depth_detrended_corr', 0):.3f} p90={d_use.get('depth_detrended_p90_err', 0):.3f} scale={d_use.get('depth_protrusion_scale_ratio', 1):.2f}"
+        if isinstance(d_use, dict) and d_use.get("available")
+        else ""
+    )
+    sub_line2 = (
+        f"RAW: mean={m_use.get('normal_mean_angular_err_deg', 0):.1f}deg within20={m_use.get('normal_within_20deg_pct', 0):.0f}% | "
+        f"curved_ratio={m_use.get('curved_coverage_ratio', 0):.2f} | bevel45={m_use.get('strict_bevel_dir_45_pct', m_use.get('bevel_direction_agreement_pct', 0)):.0f}% | "
+        f"{cr_txt}{d_txt}"
+    )
+    draw.text((pad, 28), sub_line1, fill=(226, 232, 240), font=f_s)
+    draw.text((pad, 46), sub_line2, fill=(148, 163, 184), font=f_s)
+
+    all_rows = [row1_panels] + ([row2_panels] if row2_panels else [])
+    for r_idx, r_panels in enumerate(all_rows):
+        for idx, (plbl, parr) in enumerate(r_panels):
+            px0 = pad + idx * (tw + gap)
+            py0 = hdr_h + pad + r_idx * (lbl_h + th + gap)
+            draw.rectangle([px0 - 1, py0 - 1, px0 + tw + 1, py0 + lbl_h + th + 1], outline=(56, 70, 94), width=1)
+            draw.rectangle([px0, py0, px0 + tw, py0 + lbl_h], fill=(30, 41, 59))
+            draw.text((px0 + 6, py0 + 5), plbl, fill=(34, 211, 238), font=f_s)
+            pim = Image.fromarray(parr, mode="RGB")
+            sc_p = min(tw / max(pim.width, 1), th / max(pim.height, 1))
+            nw = max(1, int(round(pim.width * sc_p)))
+            nh = max(1, int(round(pim.height * sc_p)))
+            rs = pim.resize((nw, nh), Image.Resampling.LANCZOS)
+            tile_bg = Image.new("RGB", (tw, th), (10, 14, 22))
+            ox_p = (tw - nw) // 2
+            oy_p = (th - nh) // 2
+            tile_bg.paste(rs, (ox_p, oy_p))
+            # Stamp crisp numbered badges onto Panel 3 hotspots (with semantic zone + deg/mm delta when available)
+            if r_idx == 0 and idx == 2 and hotspots:
+                tdraw = ImageDraw.Draw(tile_bg)
+                for hs in hotspots[:3]:
+                    bpx = hs.get("bbox_px")
+                    if isinstance(bpx, list) and len(bpx) == 4:
+                        tx_b = ox_p + int(round(bpx[0] * sc_p))
+                        ty_b = max(2, oy_p + int(round(bpx[1] * sc_p)) - 14)
+                        rk = int(hs.get("rank", 1))
+                        z_nm = str(hs.get("zone_name") or "").strip()
+                        if z_nm:
+                            z_short = z_nm[:14]
+                            d_bits: list[str] = []
+                            p_deg = hs.get("pitch_delta_deg")
+                            if isinstance(p_deg, (int, float)) and abs(float(p_deg)) >= 1.0:
+                                d_bits.append(f"{float(p_deg):+.0f}d")
+                            d_mm = hs.get("delta_mm")
+                            if isinstance(d_mm, (int, float)) and abs(float(d_mm)) >= 0.5:
+                                d_bits.append(f"{float(d_mm):+.1f}mm")
+                            badge_txt = f"#{rk} {z_short}" + (f" {'/'.join(d_bits)}" if d_bits else "")
+                        else:
+                            badge_txt = f"#{rk} {hs.get('area_pct', 0):.1f}%"
+                        try:
+                            bb_t = tdraw.textbbox((0, 0), badge_txt, font=f_s)
+                            bw_pill = max(38, int(bb_t[2] - bb_t[0]) + 6)
+                            bh_pill = max(13, int(bb_t[3] - bb_t[1]) + 4)
+                        except Exception:
+                            bw_pill = max(38, len(badge_txt) * 6 + 6)
+                            bh_pill = 14
+                        tx_b = max(2, min(tw - bw_pill - 2, tx_b))
+                        tdraw.rectangle([tx_b, ty_b, min(tw - 1, tx_b + bw_pill), min(th - 1, ty_b + bh_pill)], fill=(15, 23, 42))
+                        tdraw.text((tx_b + 3, ty_b + 1), badge_txt, fill=(255, 230, 40), font=f_s)
+            im_out.paste(tile_bg, (px0, py0 + lbl_h))
     return im_out
+
+
+def render_model_camera_depth_map(
+    sc: Any,
+    cam_obj: Any,
+    out_depth_rgba_png: str | Path,
+    *,
+    targets: list[Any] | None = None,
+    samples: int = 4,
+    engine: str = "cycles",
+    out_z16_png: str | Path | None = None,
+    out_meta: dict[str, Any] | None = None,
+) -> str:
+    """Render the 3D asset's normalized linear Camera View-Z Depth Map (brighter=closer, darker=farther, RGBA).
+
+    Strictly returns `os.path.abspath(out_depth_rgba_png)` (`str`) for 100% backward compatibility.
+    Supports `engine="eevee"`/`"fast"` (~45-280 ms, pixel-equivalent mean diff `0.12/255` vs Cycles on Blender 5.3.1,
+    with automatic Cycles fallback if headless EEVEE fails) AND optional `out_z16_png` (16-bit linear depth) +
+    `out_meta` dict (`z_near_bu`, `z_far_bu`, `z_near_m`, `z_far_m`, `scene_scale`, `engine_used`, `z16_path`).
+    """
+    bpy = _require_bpy()
+    from mathutils import Vector  # type: ignore
+
+    bake, _core = _load_vflib_mods()
+    tgt_list = targets if targets else _select_scene_targets()
+    lo, hi = _targets_world_bbox(tgt_list)
+    scene_scale = _get_scene_scale_safe(sc)
+    corners = [
+        Vector((x, y, z))
+        for x in (lo.x, hi.x)
+        for y in (lo.y, hi.y)
+        for z in (lo.z, hi.z)
+    ]
+    cam_inv = cam_obj.matrix_world.inverted()
+    z_dists = [-(cam_inv @ c).z for c in corners]
+    z_near = max(0.005, min(z_dists) - 0.01 * max(1e-3, max(z_dists) - min(z_dists)))
+    z_far = max(z_near + 0.02, max(z_dists) + 0.01 * max(1e-3, max(z_dists) - min(z_dists)))
+
+    vl = bpy.context.view_layer
+    prev_cam = sc.camera
+    prev_override = vl.material_override
+    prev_eng = sc.render.engine
+    prev_samples = int(sc.cycles.samples)
+    prev_denoise = bool(sc.cycles.use_denoising)
+    prev_transp = bool(sc.render.film_transparent)
+    prev_cm = sc.render.image_settings.color_mode
+    prev_fmt = sc.render.image_settings.file_format
+    prev_depth = getattr(sc.render.image_settings, "color_depth", "8")
+    prev_vt = sc.view_settings.view_transform
+    prev_dd = sc.display_settings.display_device
+    prev_look = sc.view_settings.look
+    prev_exp = float(sc.view_settings.exposure)
+    prev_gam = float(sc.view_settings.gamma)
+    prev_bounces = int(sc.cycles.max_bounces)
+    img_set = sc.render.image_settings
+    prev_img_cm = getattr(img_set, "color_management", "FOLLOW_SCENE")
+    prev_img_dd = getattr(getattr(img_set, "display_settings", None), "display_device", "sRGB")
+    prev_img_vt = getattr(getattr(img_set, "view_settings", None), "view_transform", "Raw")
+    prev_img_look = getattr(getattr(img_set, "view_settings", None), "look", "None")
+    prev_img_exp = float(getattr(getattr(img_set, "view_settings", None), "exposure", 0.0))
+    prev_img_gam = float(getattr(getattr(img_set, "view_settings", None), "gamma", 1.0))
+
+    mat = bpy.data.materials.new(name="VF_CameraDepthAuditMat_TMP")
+    if getattr(mat, "node_tree", None) is None:
+        mat.use_nodes = True
+    nt = mat.node_tree
+    nt.nodes.clear()
+    n_cam = nt.nodes.new("ShaderNodeCameraData")
+    n_map = nt.nodes.new("ShaderNodeMapRange")
+    n_map.clamp = True
+    n_map.inputs["From Min"].default_value = float(z_near)
+    n_map.inputs["From Max"].default_value = float(z_far)
+    # Near = bright white (0.96), Far = dark gray (0.08) matching Stage 0 depth convention
+    n_map.inputs["To Min"].default_value = 0.96
+    n_map.inputs["To Max"].default_value = 0.08
+    n_comb = nt.nodes.new("ShaderNodeCombineColor")
+    n_emit = nt.nodes.new("ShaderNodeEmission")
+    n_emit.inputs["Strength"].default_value = 1.0
+    n_out = nt.nodes.new("ShaderNodeOutputMaterial")
+
+    nt.links.new(n_cam.outputs["View Z Depth"], n_map.inputs["Value"])
+    nt.links.new(n_map.outputs["Result"], n_comb.inputs["Red"])
+    nt.links.new(n_map.outputs["Result"], n_comb.inputs["Green"])
+    nt.links.new(n_map.outputs["Result"], n_comb.inputs["Blue"])
+    nt.links.new(n_comb.outputs["Color"], n_emit.inputs["Color"])
+    nt.links.new(n_emit.outputs["Emission"], n_out.inputs["Surface"])
+
+    out_p = os.path.abspath(str(out_depth_rgba_png))
+    os.makedirs(os.path.dirname(out_p), exist_ok=True)
+    req_eng = str(engine or "cycles").strip().lower()
+    engine_used = "CYCLES"
+    try:
+        sc.camera = cam_obj
+        sc.render.film_transparent = True
+        img_set.file_format = "PNG"
+        img_set.color_mode = "RGBA"
+        sc.display_settings.display_device = "sRGB"
+        sc.view_settings.view_transform = "Raw"
+        sc.view_settings.look = "None"
+        sc.view_settings.exposure = 0.0
+        sc.view_settings.gamma = 1.0
+        if hasattr(img_set, "color_management"):
+            img_set.color_management = "OVERRIDE"
+            img_set.display_settings.display_device = "sRGB"
+            img_set.view_settings.view_transform = "Raw"
+            img_set.view_settings.look = "None"
+            img_set.view_settings.exposure = 0.0
+            img_set.view_settings.gamma = 1.0
+        vl.material_override = mat
+
+        def _do_render(dst_file: str) -> str:
+            if req_eng in ("eevee", "fast", "auto"):
+                eid = _configure_eevee_geometry_pass(sc)
+                if eid is not None:
+                    try:
+                        bake.render_still_safe(sc, dst_file, cooldown=0.0)
+                        return eid
+                    except Exception:
+                        pass
+            bake.enable_cycles_gpu(sc, use_denoising=False)
+            sc.cycles.samples = max(1, int(samples))
+            sc.cycles.use_denoising = False
+            sc.cycles.max_bounces = 0
+            bake.render_still_safe(sc, dst_file, cooldown=0.0)
+            return "CYCLES"
+
+        engine_used = _do_render(out_p)
+        z16_written: str | None = None
+        if out_z16_png:
+            z16_p = os.path.abspath(str(out_z16_png))
+            os.makedirs(os.path.dirname(z16_p), exist_ok=True)
+            n_map.inputs["To Min"].default_value = 0.0
+            n_map.inputs["To Max"].default_value = 1.0
+            try:
+                img_set.color_depth = "16"
+            except Exception:
+                pass
+            _do_render(z16_p)
+            z16_written = z16_p
+
+        if isinstance(out_meta, dict):
+            mw_c = cam_obj.matrix_world
+            rot3 = mw_c.to_3x3().normalized()
+            out_meta.update({
+                "z_near_bu": round(float(z_near), 5),
+                "z_far_bu": round(float(z_far), 5),
+                "z_near_m": round(float(z_near) / scene_scale, 5),
+                "z_far_m": round(float(z_far) / scene_scale, 5),
+                "scene_scale": scene_scale,
+                "lens_mm": float(cam_obj.data.lens),
+                "sensor_width_mm": float(cam_obj.data.sensor_width),
+                "origin_bu": [float(mw_c.translation.x), float(mw_c.translation.y), float(mw_c.translation.z)],
+                "right": [float(v) for v in (rot3 @ Vector((1.0, 0.0, 0.0)))],
+                "up": [float(v) for v in (rot3 @ Vector((0.0, 1.0, 0.0)))],
+                "forward": [float(v) for v in (rot3 @ Vector((0.0, 0.0, -1.0)))],
+                "engine_used": engine_used,
+                "z16_path": z16_written,
+            })
+        return out_p
+    finally:
+        vl.material_override = prev_override
+        sc.camera = prev_cam
+        sc.render.engine = prev_eng
+        sc.cycles.samples = prev_samples
+        sc.cycles.use_denoising = prev_denoise
+        sc.cycles.max_bounces = prev_bounces
+        sc.render.film_transparent = prev_transp
+        img_set.color_mode = prev_cm
+        img_set.file_format = prev_fmt
+        try:
+            img_set.color_depth = prev_depth
+        except Exception:
+            pass
+        try:
+            sc.display_settings.display_device = prev_dd
+            sc.view_settings.view_transform = prev_vt
+            sc.view_settings.look = prev_look
+            if hasattr(img_set, "color_management"):
+                img_set.color_management = prev_img_cm
+                img_set.display_settings.display_device = prev_img_dd
+                img_set.view_settings.view_transform = prev_img_vt
+                img_set.view_settings.look = prev_img_look
+                img_set.view_settings.exposure = prev_img_exp
+                img_set.view_settings.gamma = prev_img_gam
+        except Exception:
+            pass
+        sc.view_settings.exposure = prev_exp
+        sc.view_settings.gamma = prev_gam
+        try:
+            if mat.name in bpy.data.materials:
+                bpy.data.materials.remove(mat)
+        except Exception:
+            pass
 
 
 def render_model_camera_normal_map(
@@ -2241,12 +3449,12 @@ def render_model_camera_normal_map(
     out_normal_rgba_png: str | Path,
     *,
     samples: int = 4,
+    engine: str = "cycles",
 ) -> str:
     """Render the 3D asset's TRUE OpenGL Camera-Space Normal Map (`R=nx, G=ny, B=nz` in [0,1] on transparent BG).
 
-    Uses a zero-bounce Emission material override (`Geometry.Normal -> VectorTransform(WORLD->CAMERA, NORMAL) ->
-    Normalize -> *0.5 + 0.5`) with `view_transform='Raw'` so linear normal components map 1:1 to exact RGB bytes
-    (`(0,0,+1) -> (128,128,255) = #8080FF`), restoring 100% of scene/material/color-management state in `finally`.
+    Supports `engine="eevee"`/`"fast"` (~44 ms warm, pixel-equivalent `mean diff = 0.14/255` vs Cycles on Blender 5.3.1,
+    with automatic Cycles fallback) and `engine="cycles"` (zero-bounce GPU Emission override).
     """
     bpy = _require_bpy()
     bake, _core = _load_vflib_mods()
@@ -2288,7 +3496,7 @@ def render_model_camera_normal_map(
     n_norm.operation = "NORMALIZE"
     n_madd = nt.nodes.new("ShaderNodeVectorMath")
     n_madd.operation = "MULTIPLY_ADD"
-    # Cycles CAMERA space has +X right, +Y up, -Z toward camera -> flip Z sign to match OpenGL (+Z toward viewer)!
+    # Cycles/EEVEE CAMERA space has +X right, +Y up, -Z toward camera -> flip Z sign to match OpenGL (+Z toward viewer)!
     n_madd.inputs[1].default_value = (0.5, 0.5, -0.5)
     n_madd.inputs[2].default_value = (0.5, 0.5, 0.5)
     n_emit = nt.nodes.new("ShaderNodeEmission")
@@ -2303,12 +3511,9 @@ def render_model_camera_normal_map(
 
     out_p = os.path.abspath(str(out_normal_rgba_png))
     os.makedirs(os.path.dirname(out_p), exist_ok=True)
+    req_eng = str(engine or "cycles").strip().lower()
     try:
-        bake.enable_cycles_gpu(sc, use_denoising=False)
         sc.camera = cam_obj
-        sc.cycles.samples = max(1, int(samples))
-        sc.cycles.use_denoising = False
-        sc.cycles.max_bounces = 0
         sc.render.film_transparent = True
         img_set.file_format = "PNG"
         img_set.color_mode = "RGBA"
@@ -2326,7 +3531,22 @@ def render_model_camera_normal_map(
             img_set.view_settings.exposure = 0.0
             img_set.view_settings.gamma = 1.0
         vl.material_override = mat
-        bake.render_still_safe(sc, out_p, cooldown=0.0)
+
+        rendered_ok = False
+        if req_eng in ("eevee", "fast", "auto"):
+            eid = _configure_eevee_geometry_pass(sc)
+            if eid is not None:
+                try:
+                    bake.render_still_safe(sc, out_p, cooldown=0.0)
+                    rendered_ok = True
+                except Exception:
+                    rendered_ok = False
+        if not rendered_ok:
+            bake.enable_cycles_gpu(sc, use_denoising=False)
+            sc.cycles.samples = max(1, int(samples))
+            sc.cycles.use_denoising = False
+            sc.cycles.max_bounces = 0
+            bake.render_still_safe(sc, out_p, cooldown=0.0)
         return out_p
     finally:
         vl.material_override = prev_override
@@ -2368,11 +3588,23 @@ def _compose_normal_4panel_via_venv_or_local(
     *,
     core_shift_px: tuple[int, int] = (0, 0),
     title: str = "",
+    ref_depth_path: str | None = None,
+    model_depth_rgba_path: str | None = None,
+    depth_metrics: dict[str, Any] | None = None,
+    depth_source: str = "integrated_from_nanobanana_normal",
 ) -> str:
-    """Compose the crisp PIL 4-panel 3D Asset Normal Audit strip (delegating to `.venv` when inside Blender)."""
+    """Compose the crisp PIL 4/8-panel 3D Asset Normal & Depth Audit strip (delegating to `.venv` when inside Blender)."""
     if Image is not None:
         im = compose_4panel_normal_diff(
-            ref_normal_path, model_normal_rgba_path, normal_metrics, core_shift_px=core_shift_px, title=title
+            ref_normal_path,
+            model_normal_rgba_path,
+            normal_metrics,
+            core_shift_px=core_shift_px,
+            title=title,
+            ref_depth_img=ref_depth_path,
+            model_depth_rgba=model_depth_rgba_path,
+            depth_metrics=depth_metrics,
+            depth_source=depth_source,
         )
         os.makedirs(os.path.dirname(os.path.abspath(out_png)), exist_ok=True)
         im.save(out_png, format="PNG")
@@ -2385,14 +3617,27 @@ def _compose_normal_4panel_via_venv_or_local(
         metrics_tmp = out_png + ".nrm_metrics.tmp.json"
         try:
             with open(metrics_tmp, "w", encoding="utf-8") as fh:
-                json.dump({"metrics": normal_metrics, "shift": [int(core_shift_px[0]), int(core_shift_px[1])]}, fh)
+                json.dump(
+                    {
+                        "metrics": normal_metrics,
+                        "shift": [int(core_shift_px[0]), int(core_shift_px[1])],
+                        "ref_depth_path": ref_depth_path,
+                        "model_depth_rgba_path": model_depth_rgba_path,
+                        "depth_metrics": depth_metrics,
+                        "depth_source": depth_source,
+                    },
+                    fh,
+                )
             ref_audit_py = os.path.join(THIS_DIR, "ref_audit.py")
             script = (
                 "import importlib.util, json, sys; "
                 "sp = importlib.util.spec_from_file_location('ref_audit', sys.argv[6]); "
                 "ra = importlib.util.module_from_spec(sp); sp.loader.exec_module(ra); "
                 "d = json.load(open(sys.argv[3], encoding='utf-8')); "
-                "im = ra.compose_4panel_normal_diff(sys.argv[1], sys.argv[2], d['metrics'], core_shift_px=tuple(d['shift']), title=sys.argv[5]); "
+                "im = ra.compose_4panel_normal_diff("
+                "sys.argv[1], sys.argv[2], d['metrics'], core_shift_px=tuple(d['shift']), title=sys.argv[5], "
+                "ref_depth_img=d.get('ref_depth_path'), model_depth_rgba=d.get('model_depth_rgba_path'), "
+                "depth_metrics=d.get('depth_metrics'), depth_source=d.get('depth_source') or 'integrated_from_nanobanana_normal'); "
                 "im.save(sys.argv[4], format='PNG')"
             )
             rc = subprocess.call([venv_py, "-c", script, ref_normal_path, model_normal_rgba_path, metrics_tmp, out_png, title, ref_audit_py])
@@ -2406,13 +3651,21 @@ def _compose_normal_4panel_via_venv_or_local(
                     pass
 
     arr = compose_4panel_normal_diff(
-        ref_normal_path, model_normal_rgba_path, normal_metrics, core_shift_px=core_shift_px, title=title
+        ref_normal_path,
+        model_normal_rgba_path,
+        normal_metrics,
+        core_shift_px=core_shift_px,
+        title=title,
+        ref_depth_img=ref_depth_path,
+        model_depth_rgba=model_depth_rgba_path,
+        depth_metrics=depth_metrics,
+        depth_source=depth_source,
     )
     return _save_png_rgba(arr, out_png)
 
 
 # ---------------------------------------------------------------------------
-# CLI Entrypoint (`vforge verify-ref`)
+# CLI Entrypoint (`vforge verify-ref` & `vforge calibrate-materials`)
 # ---------------------------------------------------------------------------
 
 def _compose_4panel_via_venv_or_local(
@@ -2460,6 +3713,325 @@ def _compose_4panel_via_venv_or_local(
     return _save_png_rgba(arr, out_png)
 
 
+def _verify_single_reference_in_scene(
+    sc: Any,
+    base_targets: list[Any],
+    *,
+    ref_path: str,
+    ref_index: int,
+    out_dir: str,
+    spec_path: str,
+    spec_data: dict[str, Any],
+    solve_pose: bool,
+    update_spec: bool,
+    samples: int,
+    res: int,
+    geometry_engine: str,
+    enable_zone_deltas: bool,
+    sheet_suffix: str = "",
+) -> dict[str, Any]:
+    """Run pose solve / render + normal/depth + semantic per-zone 3D deltas for one reference view."""
+    bpy = _require_bpy()
+    bake, core = _load_vflib_mods()
+    from mathutils import Vector as _V3  # type: ignore
+
+    refs_list = spec_data.get("references") or []
+    ref_entry = dict(refs_list[ref_index]) if (0 <= ref_index < len(refs_list)) else {}
+    init_pose = dict(ref_entry.get("camera") or {})
+    ref_loadout_parts = [str(n) for n in (ref_entry.get("loadout_parts") or [])]
+    ref_part_offsets = dict(ref_entry.get("part_offsets") or {})
+    spec_kind = str(spec_data.get("kind") or "prop")
+    target_len_m = float(spec_data.get("target_length_m") or 0.0)
+    ref_length_mm: float | None = (target_len_m * 1000.0) if target_len_m > 1e-4 else None
+    if ref_entry.get("loadout_length_m"):
+        try:
+            ll_m = float(ref_entry["loadout_length_m"])
+            if ll_m > 1e-4:
+                ref_length_mm = ll_m * 1000.0
+        except Exception:
+            pass
+    ref_role = str(ref_entry.get("suggested_role") or ref_entry.get("view") or "")
+
+    # Snapshot object visibility + locations so `--all-refs` restores cleanly between views
+    saved_vis: dict[str, tuple[bool, bool, tuple[float, float, float]]] = {}
+    for o in bpy.data.objects:
+        if o.type == "MESH" and o.name in sc.objects:
+            saved_vis[o.name] = (
+                bool(o.hide_render),
+                bool(o.hide_viewport),
+                (float(o.location.x), float(o.location.y), float(o.location.z)),
+            )
+
+    targets = list(base_targets)
+    try:
+        if ref_loadout_parts:
+            lset = set(ref_loadout_parts)
+            for o in bpy.data.objects:
+                if o.type == "MESH" and o.name in sc.objects:
+                    o.hide_render = o.name not in lset
+                    o.hide_viewport = o.name not in lset
+            for oname, delta in ref_part_offsets.items():
+                ob_o = bpy.data.objects.get(str(oname))
+                if ob_o is not None and isinstance(delta, (list, tuple)) and len(delta) == 3:
+                    ob_o.location = ob_o.location + _V3((float(delta[0]), float(delta[1]), float(delta[2])))
+            bpy.context.view_layer.update()
+            targets = [o for o in bpy.data.objects if o.type == "MESH" and o.name in lset and o.name in sc.objects] or targets
+
+        sfx = f"_{sheet_suffix}" if sheet_suffix else ""
+        model_rgba_png = os.path.join(out_dir, f"verify_ref_model_rgba{sfx}.png")
+        pass_eng = "eevee" if geometry_engine in ("fast", "workbench", "eevee") else "cycles"
+
+        if solve_pose:
+            res_solve = solve_reference_camera_pose(
+                sc,
+                targets,
+                ref_path,
+                init_pose=init_pose,
+                samples=min(samples, 16),
+                res=res,
+                update_spec=update_spec,
+                spec_path=spec_path,
+                ref_index=ref_index,
+                out_best_png=model_rgba_png,
+                geometry_engine=geometry_engine,
+            )
+            pose = res_solve["pose"]
+            metrics = res_solve["metrics"]
+        else:
+            lo, hi = _targets_world_bbox(targets)
+            ref_rgba = _load_image_rgba(ref_path)
+            rh, rw = ref_rgba.shape[:2]
+            aspect = rw / max(rh, 1)
+            rx = res if rw >= rh else max(128, int(round(res * aspect)))
+            ry = res if rh > rw else max(128, int(round(res / max(aspect, 0.25))))
+            pose = {
+                "lens_mm": float(init_pose.get("lens_mm", 50.0)),
+                "azimuth_deg": float(init_pose.get("azimuth_deg", 30.0)),
+                "elevation_deg": float(init_pose.get("elevation_deg", 16.0)),
+                "roll_deg": float(init_pose.get("roll_deg", 0.0)),
+                "distance_scale": float(init_pose.get("distance_scale", 1.08)),
+            }
+            if geometry_engine in ("fast", "workbench", "eevee"):
+                fast_col = core.fresh_collection("VF_FastVerifyCam_ref")
+                try:
+                    cam_data = bpy.data.cameras.new("VF_VerifyRefCam")
+                    cam = bpy.data.objects.new("VF_VerifyRefCam", cam_data)
+                    fast_col.objects.link(cam)
+                    _frame_pose_camera(cam, lo, hi, res_x=rx, res_y=ry, **pose)
+                    sc.render.resolution_x = rx
+                    sc.render.resolution_y = ry
+                    render_model_silhouette_fast(sc, cam, model_rgba_png, clay_preview=True)
+                    metrics = compute_pixel_verification_metrics(
+                        ref_path,
+                        model_rgba_png,
+                        ref_length_mm=ref_length_mm,
+                        ref_role=ref_role,
+                    )
+                finally:
+                    core.clear_collection(fast_col)
+                    bpy.data.collections.remove(fast_col)
+            else:
+                studio_col, studio_world = setup_product_verification_studio(sc, lo, hi, white_bg=True)
+                try:
+                    cam_data = bpy.data.cameras.new("VF_VerifyRefCam")
+                    cam = bpy.data.objects.new("VF_VerifyRefCam", cam_data)
+                    studio_col.objects.link(cam)
+                    sc.camera = cam
+                    _frame_pose_camera(cam, lo, hi, res_x=rx, res_y=ry, **pose)
+                    bake.enable_cycles_gpu(sc, use_denoising=True)
+                    sc.cycles.samples = samples
+                    sc.render.resolution_x = rx
+                    sc.render.resolution_y = ry
+                    sc.render.film_transparent = True
+                    sc.render.image_settings.file_format = "PNG"
+                    sc.render.image_settings.color_mode = "RGBA"
+                    bake.render_still_safe(sc, model_rgba_png, cooldown=0.0)
+                    metrics = compute_pixel_verification_metrics(
+                        ref_path,
+                        model_rgba_png,
+                        ref_length_mm=ref_length_mm,
+                        ref_role=ref_role,
+                    )
+                finally:
+                    core.clear_collection(studio_col)
+                    bpy.data.collections.remove(studio_col)
+                    bpy.data.worlds.remove(studio_world)
+
+        # 3D Asset Normal, Depth & Semantic Per-Zone 3D Delta Verification (v2.7 / v3.0)
+        ref_nrm_path = find_reference_normal_map(ref_path)
+        ref_dep_path, ref_dep_src = find_reference_depth_map(ref_path, allow_integrated=True)
+        normal_audit: dict[str, Any] | None = None
+        depth_audit: dict[str, Any] | None = None
+        semantic_zone_deltas: dict[str, Any] | None = None
+        normal_verify_png: str | None = None
+        model_normal_png: str | None = None
+        model_depth_png: str | None = None
+        model_zone_png: str | None = None
+
+        need_geom_cam = bool((ref_nrm_path is not None and ref_nrm_path.is_file()) or enable_zone_deltas)
+        if need_geom_cam:
+            lo, hi = _targets_world_bbox(targets)
+            nrm_col = core.fresh_collection("VF_NormalVerifyCam_ref")
+            try:
+                cam_d = bpy.data.cameras.new("VF_NormalVerifyCam")
+                cam_n = bpy.data.objects.new("VF_NormalVerifyCam", cam_d)
+                nrm_col.objects.link(cam_n)
+                ref_rgba_n = _load_image_rgba(ref_path)
+                rh_n, rw_n = ref_rgba_n.shape[:2]
+                asp_n = rw_n / max(rh_n, 1)
+                rx_n = res if rw_n >= rh_n else max(128, int(round(res * asp_n)))
+                ry_n = res if rh_n > rw_n else max(128, int(round(res / max(asp_n, 0.25))))
+                _frame_pose_camera(cam_n, lo, hi, res_x=rx_n, res_y=ry_n, **pose)
+                sc.render.resolution_x = rx_n
+                sc.render.resolution_y = ry_n
+
+                c_shift = tuple(metrics.get("core_shift_px") or (0, 0))
+                az_v = float(pose.get("azimuth_deg", 0.0)) % 360.0
+                f_right = True if (45.0 <= az_v <= 135.0) else (False if (225.0 <= az_v <= 315.0) else None)
+                depth_meta: dict[str, Any] = {}
+                normal_arrays: dict[str, np.ndarray] | None = None
+                depth_arrays: dict[str, np.ndarray] | None = None
+                d_ref_for_sheet: str | None = None
+                d_mod_for_sheet: str | None = None
+                d_src_for_sheet = "integrated_from_nanobanana_normal"
+
+                if ref_nrm_path is not None and ref_nrm_path.is_file():
+                    model_normal_png = os.path.join(out_dir, f"verify_ref_model_normal{sfx}.png")
+                    render_model_camera_normal_map(sc, cam_n, model_normal_png, samples=4, engine=pass_eng)
+                    model_depth_png = os.path.join(out_dir, f"verify_ref_model_depth{sfx}.png")
+                    render_model_camera_depth_map(
+                        sc, cam_n, model_depth_png, targets=targets, samples=4, engine=pass_eng, out_meta=depth_meta
+                    )
+                    normal_audit = compute_normal_verification_metrics(
+                        str(ref_nrm_path),
+                        model_normal_png,
+                        core_shift_px=(int(c_shift[0]), int(c_shift[1])),
+                        kind=spec_kind,
+                        facing_right=f_right,
+                        return_arrays=bool(enable_zone_deltas),
+                    )
+                    if isinstance(normal_audit, dict) and "_arrays" in normal_audit:
+                        normal_arrays = normal_audit.pop("_arrays")
+
+                    if ref_dep_src in ("nanobanana", "local_onnx") and ref_dep_path is not None and ref_dep_path.is_file():
+                        depth_audit = compute_depth_verification_metrics(
+                            str(ref_dep_path),
+                            model_depth_png,
+                            core_shift_px=(int(c_shift[0]), int(c_shift[1])),
+                            depth_source=ref_dep_src,
+                            return_arrays=bool(enable_zone_deltas),
+                        )
+                        d_ref_for_sheet = str(ref_dep_path)
+                        d_mod_for_sheet = model_depth_png
+                        d_src_for_sheet = ref_dep_src
+                    else:
+                        depth_audit = compute_depth_verification_metrics(
+                            str(ref_nrm_path),
+                            model_normal_png,
+                            core_shift_px=(int(c_shift[0]), int(c_shift[1])),
+                            depth_source="integrated_from_nanobanana_normal",
+                            return_arrays=bool(enable_zone_deltas),
+                        )
+                        d_ref_for_sheet = str(ref_nrm_path)
+                        d_mod_for_sheet = model_normal_png
+                        d_src_for_sheet = "integrated_from_nanobanana_normal"
+                    if isinstance(depth_audit, dict) and "_arrays" in depth_audit:
+                        depth_arrays = depth_audit.pop("_arrays")
+
+                if enable_zone_deltas:
+                    if not depth_meta:
+                        model_depth_png = os.path.join(out_dir, f"verify_ref_model_depth{sfx}.png")
+                        try:
+                            render_model_camera_depth_map(
+                                sc, cam_n, model_depth_png, targets=targets, samples=2, engine=pass_eng, out_meta=depth_meta
+                            )
+                        except Exception:
+                            pass
+                    model_zone_png = os.path.join(out_dir, f"verify_ref_model_zone_id{sfx}.png")
+                    try:
+                        z_res = render_model_zone_id_map(sc, cam_n, targets, model_zone_png, engine=pass_eng)
+                    except Exception:
+                        z_res = None
+                        model_zone_png = None
+                    r_mask_z, r_bbox_z, _ = segment_ref_foreground(ref_path)
+                    r_bbox_z = tuple(int(v) for v in r_bbox_z)
+                    mod_rgba_z = _load_image_rgba(model_rgba_png)
+                    _, m_mask_z = place_tight_bbox_on_canvas(mod_rgba_z, (rw_n, rh_n), r_bbox_z)
+                    if int(c_shift[0]) != 0 or int(c_shift[1]) != 0:
+                        _, m_mask_z = _shift_canvas_and_mask(
+                            np.zeros((rh_n, rw_n, 3), dtype=np.uint8), m_mask_z, int(c_shift[0]), int(c_shift[1])
+                        )
+                    semantic_zone_deltas = compute_semantic_zone_3d_deltas(
+                        r_mask_z,
+                        m_mask_z,
+                        ref_bbox=r_bbox_z,
+                        core_shift_px=(int(c_shift[0]), int(c_shift[1])),
+                        zone_id_rgba=model_zone_png if (z_res and z_res.get("ok")) else None,
+                        zone_lookup=(z_res.get("zone_lookup") if isinstance(z_res, dict) else None),
+                        normal_arrays=normal_arrays,
+                        depth_arrays=depth_arrays,
+                        camera_meta=depth_meta or {"scene_scale": _get_scene_scale_safe(sc)},
+                        ref_length_mm=ref_length_mm,
+                        kind=spec_kind,
+                        facing_right=f_right,
+                        top_hotspots=(normal_audit.get("top_hotspots") if isinstance(normal_audit, dict) else None),
+                    )
+                    metrics["semantic_zone_deltas"] = semantic_zone_deltas
+
+                if ref_nrm_path is not None and ref_nrm_path.is_file() and isinstance(normal_audit, dict):
+                    normal_verify_png = os.path.join(out_dir, f"normal_verification{sfx}.png")
+                    _compose_normal_4panel_via_venv_or_local(
+                        str(ref_nrm_path),
+                        model_normal_png,
+                        normal_audit,
+                        normal_verify_png,
+                        core_shift_px=(int(c_shift[0]), int(c_shift[1])),
+                        title=f"3D ASSET NORMAL & DEPTH VERIFICATION — {os.path.basename(ref_path)}",
+                        ref_depth_path=d_ref_for_sheet,
+                        model_depth_rgba_path=d_mod_for_sheet,
+                        depth_metrics=depth_audit,
+                        depth_source=d_src_for_sheet,
+                    )
+                    metrics["normal_audit"] = normal_audit
+                    metrics["depth_audit"] = depth_audit
+            finally:
+                core.clear_collection(nrm_col)
+                bpy.data.collections.remove(nrm_col)
+
+        verify_png = os.path.join(out_dir, f"pixel_verification{sfx}.png")
+        _compose_4panel_via_venv_or_local(
+            os.path.abspath(ref_path),
+            model_rgba_png,
+            metrics,
+            verify_png,
+            title=f"REFERENCE VERIFICATION — {os.path.basename(ref_path)}",
+        )
+        return {
+            "ref_index": int(ref_index),
+            "ref_path": os.path.abspath(ref_path),
+            "geometry_engine": geometry_engine,
+            "model_rgba_path": os.path.abspath(model_rgba_png),
+            "model_normal_path": os.path.abspath(model_normal_png) if model_normal_png else None,
+            "model_depth_path": os.path.abspath(model_depth_png) if model_depth_png else None,
+            "model_zone_id_path": os.path.abspath(model_zone_png) if model_zone_png else None,
+            "pixel_verification_sheet": os.path.abspath(verify_png),
+            "normal_verification_sheet": os.path.abspath(normal_verify_png) if normal_verify_png else None,
+            "pose": pose,
+            "metrics": metrics,
+            "normal_audit": normal_audit,
+            "depth_audit": depth_audit,
+            "semantic_zone_deltas": semantic_zone_deltas,
+        }
+    finally:
+        for oname, (h_ren, h_vp, loc_t) in saved_vis.items():
+            ob_r = bpy.data.objects.get(oname)
+            if ob_r is not None:
+                ob_r.hide_render = h_ren
+                ob_r.hide_viewport = h_vp
+                ob_r.location = _V3(loc_t)
+        bpy.context.view_layer.update()
+
+
 def main(argv: list[str] | None = None) -> int:
     if argv is None:
         raw = sys.argv[sys.argv.index("--") + 1 :] if "--" in sys.argv else sys.argv[1:]
@@ -2469,7 +4041,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Velum Forge Stage 2.5 Quantitative Reference Verification.")
     parser.add_argument("--script", default="", help="Builder Python script to execute before verifying")
     parser.add_argument("--blend", default="", help="Optional .blend file to open before verifying")
-    parser.add_argument("--ref", required=True, help="Reference image path")
+    parser.add_argument("--ref", default="", help="Reference image path (optional when --all-refs is passed)")
     parser.add_argument("--out-dir", default="", help="Output directory for pixel_verification.png & JSON")
     parser.add_argument("--solve-pose", action="store_true", help="Run 2-stage coarse->fine camera pose solver")
     parser.add_argument("--update-spec", action="store_true", help="Persist solved camera pose into asset_spec.json")
@@ -2477,8 +4049,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ref-index", type=int, default=0, help="Reference index inside asset_spec.json")
     parser.add_argument("--samples", type=int, default=16, help="Cycles samples for verification render")
     parser.add_argument("--res", type=int, default=420, help="Long-edge resolution for pose search / render")
+    parser.add_argument("--fast", action="store_true", help="Use Workbench silhouette + EEVEE normal/depth/zone-ID (~20x faster than Cycles)")
+    parser.add_argument("--geometry-engine", default="cycles", choices=["auto", "fast", "cycles"], help="Geometry render engine ('fast'/'auto' = Workbench+EEVEE; 'cycles' = GPU Cycles)")
+    parser.add_argument("--all-refs", action="store_true", help="Verify every reference in asset_spec.json inside one Blender launch")
+    parser.add_argument("--zone-deltas", action=argparse.BooleanOptionalAction, default=True, help="Compute semantic per-zone 3D mm/deg deltas (default: True)")
+    parser.add_argument("--calibrate-materials", action="store_true", help="Run closed-loop per-region AgX/EEVEE PBR calibration instead of geometry verification")
+    parser.add_argument("--lighting", default="auto", choices=["auto", "studio_negative_fill", "daylight_outdoor", "source_blend_actual"], help="Lighting rig mode for --calibrate-materials")
+    parser.add_argument("--max-iters", type=int, default=2, help="Max calibration iterations (default: 2)")
+    parser.add_argument("--target-de00", type=float, default=2.5, help="Convergence CIEDE2000 threshold (default: 2.5)")
+    parser.add_argument("--kind", default="", help="Optional asset category override for calibration lighting rig")
     parser.add_argument("--json", action="store_true", help="Print JSON summary")
     args = parser.parse_args(raw)
+
+    if not args.ref and not args.all_refs:
+        print("ERROR: --ref is required unless --all-refs is passed.", file=sys.stderr)
+        return 2
 
     bpy = _require_bpy()
     bake, core = _load_vflib_mods()
@@ -2498,180 +4083,113 @@ def main(argv: list[str] | None = None) -> int:
             if exc.code not in (0, None):
                 raise RuntimeError(f"Build script exited with code {exc.code}: {sp}") from exc
 
-    raw_scale = float(core.get_scene_scale(bpy.context.scene))
-    if abs(raw_scale - 1.0) > 1e-3:
-        core.scale_scene_uniform(1.0 / raw_scale, scene=bpy.context.scene)
+    base_dir = (
+        os.path.dirname(os.path.abspath(args.script or args.blend))
+        if (args.script or args.blend)
+        else (os.path.dirname(os.path.abspath(args.ref)) if args.ref else os.getcwd())
+    )
+    out_dir = os.path.abspath(args.out_dir) if args.out_dir else os.path.join(base_dir, "renders")
+    os.makedirs(out_dir, exist_ok=True)
+
+    spec_path = args.spec or os.path.join(base_dir, "asset_spec.json")
+    spec_data: dict[str, Any] = {}
+    if os.path.isfile(spec_path):
+        try:
+            spec_data = json.loads(Path(spec_path).read_text(encoding="utf-8-sig"))
+        except Exception:
+            spec_data = {}
+
+    eff_kind = str(args.kind or spec_data.get("kind") or "prop").strip().lower()
+    is_source_actual_calib = bool(args.calibrate_materials) and (
+        str(args.lighting).strip().lower() == "source_blend_actual"
+        or (str(args.lighting).strip().lower() == "auto" and eff_kind == "retexture")
+    )
+
+    if not is_source_actual_calib:
+        raw_scale = float(core.get_scene_scale(bpy.context.scene))
+        if abs(raw_scale - 1.0) > 1e-3:
+            core.scale_scene_uniform(1.0 / raw_scale, scene=bpy.context.scene)
 
     targets = _select_scene_targets()
     if not targets:
         print("ERROR: No target mesh objects found for reference verification.", file=sys.stderr)
         return 1
 
-    base_dir = (
-        os.path.dirname(os.path.abspath(args.script or args.blend))
-        if (args.script or args.blend)
-        else os.path.dirname(os.path.abspath(args.ref))
-    )
-    out_dir = os.path.abspath(args.out_dir) if args.out_dir else os.path.join(base_dir, "renders")
-    os.makedirs(out_dir, exist_ok=True)
-
-    spec_path = args.spec or os.path.join(base_dir, "asset_spec.json")
-    init_pose: dict[str, Any] = {}
-    ref_loadout_parts: list[str] = []
-    ref_part_offsets: dict[str, Any] = {}
-    if os.path.isfile(spec_path):
-        try:
-            spec = json.loads(Path(spec_path).read_text(encoding="utf-8-sig"))
-            refs = spec.get("references") or []
-            if 0 <= args.ref_index < len(refs):
-                init_pose = dict(refs[args.ref_index].get("camera") or {})
-                ref_loadout_parts = [str(n) for n in (refs[args.ref_index].get("loadout_parts") or [])]
-                ref_part_offsets = dict(refs[args.ref_index].get("part_offsets") or {})
-        except Exception:
-            pass
-
-    if ref_loadout_parts:
-        from mathutils import Vector as _V3  # type: ignore
-
-        lset = set(ref_loadout_parts)
-        for o in bpy.data.objects:
-            if o.type == "MESH" and o.name in bpy.context.scene.objects:
-                o.hide_render = (o.name not in lset)
-                o.hide_viewport = (o.name not in lset)
-        for oname, delta in ref_part_offsets.items():
-            ob_o = bpy.data.objects.get(str(oname))
-            if ob_o is not None and isinstance(delta, (list, tuple)) and len(delta) == 3:
-                ob_o.location = ob_o.location + _V3((float(delta[0]), float(delta[1]), float(delta[2])))
-        bpy.context.view_layer.update()
-        targets = [o for o in bpy.data.objects if o.type == "MESH" and o.name in lset and o.name in bpy.context.scene.objects] or targets
-
     sc = bpy.context.scene
-    model_rgba_png = os.path.join(out_dir, "verify_ref_model_rgba.png")
 
-    if args.solve_pose:
-        res_solve = solve_reference_camera_pose(
+    if args.calibrate_materials:
+        refs_list = spec_data.get("references") or []
+        idx_r = max(0, min(len(refs_list) - 1, int(args.ref_index))) if refs_list else 0
+        ref_entry = dict(refs_list[idx_r]) if refs_list else {}
+        ref_p = args.ref or str(ref_entry.get("path") or "")
+        if not ref_p or not os.path.isfile(ref_p):
+            print("ERROR: --ref is required (or must exist in asset_spec.json) for --calibrate-materials.", file=sys.stderr)
+            return 2
+        pose = dict(ref_entry.get("camera") or {}) or None
+        report = calibrate_materials_closed_loop(
             sc,
             targets,
-            args.ref,
-            init_pose=init_pose,
-            samples=min(args.samples, 16),
-            res=args.res,
-            update_spec=args.update_spec,
-            spec_path=spec_path,
-            ref_index=args.ref_index,
-            out_best_png=model_rgba_png,
+            ref_p,
+            kind=eff_kind,
+            lighting_mode=str(args.lighting),
+            pose=pose,
+            samples=int(args.samples),
+            res=int(args.res),
+            max_iters=int(args.max_iters),
+            target_de00=float(args.target_de00),
+            apply_to_scene=False,
+            out_dir=out_dir,
         )
-        pose = res_solve["pose"]
-        metrics = res_solve["metrics"]
+        if args.json:
+            print(json.dumps(report, indent=2), flush=True)
+        else:
+            print(f"@@CALIBRATE_MATERIALS@@ {json.dumps(report)}", flush=True)
+        return 0
+
+    eff_geom_engine = "fast" if args.fast else ("fast" if args.geometry_engine == "auto" else str(args.geometry_engine))
+
+    ref_jobs: list[tuple[int, str, str]] = []
+    if args.all_refs:
+        spec_refs = spec_data.get("references") or []
+        for idx_r, r_item in enumerate(spec_refs):
+            rp_s = str(r_item.get("path") or "")
+            if rp_s and os.path.isfile(rp_s):
+                ref_jobs.append((idx_r, rp_s, "" if len(ref_jobs) == 0 else f"ref{idx_r:02d}"))
+        if not ref_jobs and args.ref and os.path.isfile(args.ref):
+            ref_jobs.append((int(args.ref_index), args.ref, ""))
     else:
-        lo, hi = _targets_world_bbox(targets)
-        studio_col, studio_world = setup_product_verification_studio(sc, lo, hi, white_bg=True)
-        try:
-            cam_data = bpy.data.cameras.new("VF_VerifyRefCam")
-            cam = bpy.data.objects.new("VF_VerifyRefCam", cam_data)
-            studio_col.objects.link(cam)
-            sc.camera = cam
+        ref_jobs.append((int(args.ref_index), args.ref, ""))
 
-            ref_rgba = _load_image_rgba(args.ref)
-            rh, rw = ref_rgba.shape[:2]
-            aspect = rw / max(rh, 1)
-            rx = args.res if rw >= rh else max(128, int(round(args.res * aspect)))
-            ry = args.res if rh > rw else max(128, int(round(args.res / max(aspect, 0.25))))
-            pose = {
-                "lens_mm": float(init_pose.get("lens_mm", 50.0)),
-                "azimuth_deg": float(init_pose.get("azimuth_deg", 30.0)),
-                "elevation_deg": float(init_pose.get("elevation_deg", 16.0)),
-                "roll_deg": float(init_pose.get("roll_deg", 0.0)),
-                "distance_scale": float(init_pose.get("distance_scale", 1.08)),
-            }
-            _frame_pose_camera(cam, lo, hi, res_x=rx, res_y=ry, **pose)
-            bake.enable_cycles_gpu(sc, use_denoising=True)
-            sc.cycles.samples = args.samples
-            sc.render.resolution_x = rx
-            sc.render.resolution_y = ry
-            sc.render.film_transparent = True
-            sc.render.image_settings.file_format = "PNG"
-            sc.render.image_settings.color_mode = "RGBA"
-            bake.render_still_safe(sc, model_rgba_png, cooldown=0.0)
-            metrics = compute_pixel_verification_metrics(args.ref, model_rgba_png)
-        finally:
-            core.clear_collection(studio_col)
-            bpy.data.collections.remove(studio_col)
-            bpy.data.worlds.remove(studio_world)
+    if not ref_jobs:
+        print("ERROR: No valid reference image(s) found for verification.", file=sys.stderr)
+        return 2
 
-    # 3D Asset Normal Verification: render actual Blender camera-space normal map & compare against Reference NB3 Normal!
-    ref_nrm_path = find_reference_normal_map(args.ref)
-    normal_audit: dict[str, Any] | None = None
-    normal_verify_png: str | None = None
-    model_normal_png: str | None = None
-    if ref_nrm_path is not None and ref_nrm_path.is_file():
-        lo, hi = _targets_world_bbox(targets)
-        nrm_col = core.fresh_collection("VF_NormalVerifyCam_ref")
-        try:
-            cam_d = bpy.data.cameras.new("VF_NormalVerifyCam")
-            cam_n = bpy.data.objects.new("VF_NormalVerifyCam", cam_d)
-            nrm_col.objects.link(cam_n)
-            ref_rgba_n = _load_image_rgba(args.ref)
-            rh_n, rw_n = ref_rgba_n.shape[:2]
-            asp_n = rw_n / max(rh_n, 1)
-            rx_n = args.res if rw_n >= rh_n else max(128, int(round(args.res * asp_n)))
-            ry_n = args.res if rh_n > rw_n else max(128, int(round(args.res / max(asp_n, 0.25))))
-            _frame_pose_camera(cam_n, lo, hi, res_x=rx_n, res_y=ry_n, **pose)
-            sc.render.resolution_x = rx_n
-            sc.render.resolution_y = ry_n
-            model_normal_png = os.path.join(out_dir, "verify_ref_model_normal.png")
-            render_model_camera_normal_map(sc, cam_n, model_normal_png, samples=4)
-            spec_kind = "prop"
-            if os.path.isfile(spec_path):
-                try:
-                    spec_kind = str(json.loads(Path(spec_path).read_text(encoding="utf-8-sig")).get("kind") or "prop")
-                except Exception:
-                    spec_kind = "prop"
-            c_shift = tuple(metrics.get("core_shift_px") or (0, 0))
-            az_v = float(pose.get("azimuth_deg", 0.0)) % 360.0
-            f_right = True if (45.0 <= az_v <= 135.0) else (False if (225.0 <= az_v <= 315.0) else None)
-            normal_audit = compute_normal_verification_metrics(
-                str(ref_nrm_path),
-                model_normal_png,
-                core_shift_px=(int(c_shift[0]), int(c_shift[1])),
-                kind=spec_kind,
-                facing_right=f_right,
-            )
-            normal_verify_png = os.path.join(out_dir, "normal_verification.png")
-            _compose_normal_4panel_via_venv_or_local(
-                str(ref_nrm_path),
-                model_normal_png,
-                normal_audit,
-                normal_verify_png,
-                core_shift_px=(int(c_shift[0]), int(c_shift[1])),
-                title=f"3D ASSET NORMAL VERIFICATION — {os.path.basename(args.ref)}",
-            )
-            metrics["normal_audit"] = normal_audit
-        finally:
-            core.clear_collection(nrm_col)
-            bpy.data.collections.remove(nrm_col)
+    per_ref_reports: list[dict[str, Any]] = []
+    for idx_r, rp_s, sfx in ref_jobs:
+        rep_one = _verify_single_reference_in_scene(
+            sc,
+            targets,
+            ref_path=rp_s,
+            ref_index=idx_r,
+            out_dir=out_dir,
+            spec_path=spec_path,
+            spec_data=spec_data,
+            solve_pose=bool(args.solve_pose),
+            update_spec=bool(args.update_spec),
+            samples=int(args.samples),
+            res=int(args.res),
+            geometry_engine=eff_geom_engine,
+            enable_zone_deltas=bool(args.zone_deltas),
+            sheet_suffix=sfx,
+        )
+        per_ref_reports.append(rep_one)
 
-    verify_png = os.path.join(out_dir, "pixel_verification.png")
-    _compose_4panel_via_venv_or_local(
-        os.path.abspath(args.ref),
-        model_rgba_png,
-        metrics,
-        verify_png,
-        title=f"REFERENCE VERIFICATION — {os.path.basename(args.ref)}",
-    )
-
-    report = {
-        "ref_path": os.path.abspath(args.ref),
-        "model_rgba_path": os.path.abspath(model_rgba_png),
-        "model_normal_path": os.path.abspath(model_normal_png) if model_normal_png else None,
-        "pixel_verification_sheet": os.path.abspath(verify_png),
-        "normal_verification_sheet": os.path.abspath(normal_verify_png) if normal_verify_png else None,
-        "pose": pose,
-        "metrics": metrics,
-        "normal_audit": normal_audit,
-    }
+    report = dict(per_ref_reports[0])
+    if len(per_ref_reports) > 1 or args.all_refs:
+        report["all_refs"] = True
+        report["per_ref_reports"] = per_ref_reports
     rep_path = os.path.join(out_dir, "ref_verify_report.json")
-    Path(rep_path).write_text(json.dumps(report, indent=2), encoding="utf-8")
+    Path(rep_path).write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8", newline="\n")
 
     if args.json:
         print(json.dumps(report, indent=2), flush=True)
@@ -2680,18 +4198,86 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
+# ---------------------------------------------------------------------------
+# Modular `_ref_audit` Sub-Package Loader (Dual-Mode + Topological Reload)
+# ---------------------------------------------------------------------------
+
+_SUBMOD_NAMES = ("fast_zone_audit", "pbr_calibration")
+
+try:
+    _IS_RELOAD = bool(_FACADE_INITIALIZED)  # type: ignore[name-defined]
+except NameError:
+    _IS_RELOAD = False
+
+
+def _load_ref_audit_subpkg():
+    if __package__:
+        subpkg_name = f"{__package__}._ref_audit"
+        pkg = importlib.import_module("._ref_audit", package=__package__)
+        return subpkg_name, pkg
+    subpkg_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_ref_audit")
+    init_py = os.path.join(subpkg_dir, "__init__.py")
+    subpkg_name = "_vf_standalone__ref_audit"
+    pkg = sys.modules.get(subpkg_name)
+    if pkg is None:
+        spec = importlib.util.spec_from_file_location(
+            subpkg_name, init_py, submodule_search_locations=[subpkg_dir]
+        )
+        assert spec is not None and spec.loader is not None
+        pkg = importlib.util.module_from_spec(spec)
+        sys.modules[subpkg_name] = pkg
+        spec.loader.exec_module(pkg)
+    return subpkg_name, pkg
+
+
+_EXPORT_MAP = {
+    "fast_zone_audit": ('_resolve_eevee_engine_id', '_configure_eevee_geometry_pass', '_load_quadflow_zones', '_get_scene_scale_safe', 'render_model_silhouette_fast', 'render_object_alpha_mask', 'render_model_zone_id_map', '_fast_silhouette_pose_score', 'compute_semantic_zone_3d_deltas'),
+    "pbr_calibration": ('_srgb_to_linear_np', '_linear_to_srgb_np', 'rgb_srgb_to_lab', 'ciede2000', '_rgb01_to_hex', 'RegionPBRTarget', 'LightingRigProfile', '_estimate_coarse_key_light_dir', 'extract_region_pbr_targets', '_setup_daylight_calibration_world', '_render_slot_id_fallback_map', '_map_zones_to_materials', '_detect_viewport_studio_hdri_path', '_compute_agx_step_multiplier', '_compute_secant_step_multiplier', '_snapshot_material_state', '_restore_material_state', 'calibrate_materials_closed_loop'),
+}
+
+_SUBPKG_NAME, _SUBPKG = _load_ref_audit_subpkg()
+_LOADED_SUBMODS = {}
+_ns = globals()
+for _sm in _SUBMOD_NAMES:
+    _full = f"{_SUBPKG_NAME}.{_sm}"
+    if _IS_RELOAD and _full in sys.modules:
+        _mod = importlib.reload(sys.modules[_full])
+    else:
+        _mod = importlib.import_module(f".{_sm}", package=_SUBPKG_NAME)
+    _mod._bind_host(_ns)
+    _LOADED_SUBMODS[_sm] = _mod
+    for _sym in _EXPORT_MAP[_sm]:
+        _ns[_sym] = getattr(_mod, _sym)
+
+_FACADE_INITIALIZED = True
+
+
 __all__ = [
+    "LightingRigProfile",
+    "RegionPBRTarget",
     "build_4panel_arrays",
+    "calibrate_materials_closed_loop",
+    "ciede2000",
     "compose_4panel_normal_diff",
     "compose_4panel_ref_diff",
+    "compose_clean_photo_comparison",
+    "compute_depth_verification_metrics",
     "compute_normal_verification_metrics",
     "compute_pixel_verification_metrics",
+    "compute_semantic_zone_3d_deltas",
+    "extract_region_pbr_targets",
+    "find_reference_depth_map",
     "find_reference_normal_map",
     "main",
     "place_tight_bbox_on_canvas",
     "render_material_vs_ref_swatch",
+    "render_model_camera_depth_map",
     "render_model_camera_normal_map",
+    "render_model_silhouette_fast",
+    "render_model_zone_id_map",
+    "render_object_alpha_mask",
     "render_paired_crop_audit",
+    "rgb_srgb_to_lab",
     "segment_ref_foreground",
     "setup_product_verification_studio",
     "solve_reference_camera_pose",

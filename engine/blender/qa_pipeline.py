@@ -104,12 +104,18 @@ def _import_asset(path: str) -> None:
 def _collection_is_excluded(col: bpy.types.Collection, include_hidden: bool = False) -> bool:
     name = col.name
     return (
-        name in STUDIO_COLLECTIONS
+        bool(col.get("vf_ignore_qa"))
+        or bool(col.get("vf_no_export"))
+        or name in STUDIO_COLLECTIONS
         or name.endswith("_ref")
         or name.startswith("EXPORT_")
         or name.endswith(("_LOD1", "_LOD2", "_LOD3"))
         or (not include_hidden and bool(col.hide_render))
     )
+
+
+def _obj_is_qa_ignored(ob: bpy.types.Object) -> bool:
+    return bool(ob.get("vf_ignore_qa")) or bool(ob.get("vf_no_export"))
 
 
 def _select_targets(
@@ -122,16 +128,20 @@ def _select_targets(
         missing = [n for n in object_names if n not in bpy.data.objects]
         if missing:
             raise KeyError(f"Requested objects not found: {missing}")
-        return [bpy.data.objects[n] for n in object_names if bpy.data.objects[n].type == "MESH"]
+        return [
+            bpy.data.objects[n]
+            for n in object_names
+            if bpy.data.objects[n].type == "MESH" and not _obj_is_qa_ignored(bpy.data.objects[n])
+        ]
 
     if collection_name:
         col = bpy.data.collections.get(collection_name)
         if col is None:
             raise KeyError(f"Collection not found: {collection_name}")
-        return [o for o in col.all_objects if o.type == "MESH"]
+        return [o for o in col.all_objects if o.type == "MESH" and not _obj_is_qa_ignored(o)]
 
     # Default: gather visible/renderable MESH objects outside studio/ref collections.
-    # When `include_hidden=True`, include hidden modular alternate meshes too (still excluding studio/ref/LOD/VF_).
+    # When `include_hidden=True`, include hidden modular alternate meshes too (still excluding studio/ref/LOD/VF_/vf_ignore_qa).
     excluded_objs: set[bpy.types.Object] = set()
     for col in bpy.data.collections:
         if _collection_is_excluded(col, include_hidden=include_hidden):
@@ -142,13 +152,16 @@ def _select_targets(
         for o in bpy.context.scene.objects
         if o.type == "MESH"
         and o not in excluded_objs
+        and not _obj_is_qa_ignored(o)
         and not o.name.startswith("VF_")
         and not o.name.startswith("Ref_")
         and (include_hidden or not o.hide_render)
     ]
     if not candidates:
         candidates = [
-            o for o in bpy.context.scene.objects if o.type == "MESH" and o not in excluded_objs
+            o
+            for o in bpy.context.scene.objects
+            if o.type == "MESH" and o not in excluded_objs and not _obj_is_qa_ignored(o)
         ]
     # Ignore leftover starter Cube when other meshes exist
     non_cube = [o for o in candidates if o.name != "Cube"]
@@ -1971,17 +1984,23 @@ def _render_arch_audit_tiles(
 
 
 def run_pipeline(args: argparse.Namespace) -> dict:
-    # Seed active detail tier BEFORE importing/executing any builder script so vflib primitives match CLI --detail-tier
+    # Seed active detail tier + detail_overrides BEFORE importing/executing any builder script so vflib primitives match CLI/spec
     pre_spec = _load_asset_spec(args)
+    pre_overrides = pre_spec.get("detail_overrides") if isinstance(pre_spec.get("detail_overrides"), dict) else None
     raw_pre_tier = str(getattr(args, "detail_tier", "auto") or "auto").strip().lower()
     if raw_pre_tier in ("low", "standard", "high", "ultra", "off"):
         os.environ["VELUM_DETAIL_TIER"] = raw_pre_tier
         try:
             from vflib import detail as _vf_detail
 
-            _vf_detail.set_active_tier(raw_pre_tier)
+            _vf_detail.set_active_tier(raw_pre_tier, overrides=pre_overrides)
         except Exception:
-            pass
+            try:
+                from vflib import detail as _vf_detail
+
+                _vf_detail.set_active_tier(raw_pre_tier)
+            except Exception:
+                pass
     elif pre_spec.get("detail_tier"):
         spec_t = str(pre_spec["detail_tier"]).strip().lower()
         if spec_t in ("low", "standard", "high", "ultra", "off"):
@@ -1989,9 +2008,39 @@ def run_pipeline(args: argparse.Namespace) -> dict:
             try:
                 from vflib import detail as _vf_detail
 
-                _vf_detail.set_active_tier(spec_t)
+                _vf_detail.set_active_tier(spec_t, overrides=pre_overrides)
             except Exception:
-                pass
+                try:
+                    from vflib import detail as _vf_detail
+
+                    _vf_detail.set_active_tier(spec_t)
+                except Exception:
+                    pass
+    # Keep workflow_commands.qa synchronized with asset_spec.json['detail_tier'] if drifted
+    try:
+        spec_cands = []
+        if getattr(args, "spec", ""):
+            spec_cands.append(os.path.abspath(args.spec))
+        if args.input:
+            spec_cands.append(os.path.join(os.path.dirname(os.path.abspath(args.input)), "asset_spec.json"))
+        spec_f = next((c for c in spec_cands if c and os.path.isfile(c)), "")
+        if spec_f and pre_spec.get("detail_tier") and isinstance(pre_spec.get("workflow_commands"), dict):
+            import re as _re_t
+
+            st = str(pre_spec["detail_tier"]).strip().lower()
+            qa_c = str(pre_spec["workflow_commands"].get("qa") or "")
+            if st in ("low", "standard", "high", "ultra") and qa_c and f"--detail-tier {st}" not in qa_c:
+                new_qa = _re_t.sub(r"--detail-tier\s+\S+", f"--detail-tier {st}", qa_c)
+                if new_qa != qa_c:
+                    pre_spec["workflow_commands"]["qa"] = new_qa
+                    if pre_spec["workflow_commands"].get("qa_fast"):
+                        pre_spec["workflow_commands"]["qa_fast"] = _re_t.sub(
+                            r"--detail-tier\s+\S+", f"--detail-tier {st}", str(pre_spec["workflow_commands"]["qa_fast"])
+                        )
+                    with open(spec_f, "w", encoding="utf-8") as _fh_s:
+                        json.dump(pre_spec, _fh_s, indent=2)
+    except Exception:
+        pass
 
     if args.input:
         _import_asset(os.path.abspath(args.input))
@@ -2053,6 +2102,11 @@ def run_pipeline(args: argparse.Namespace) -> dict:
 
     inc_hidden = bool(getattr(args, "include_hidden", False))
     qa_targets = _select_targets(args.collection, args.objects, include_hidden=True) if inc_hidden else targets
+    qa_asset_dir = (
+        os.path.dirname(os.path.abspath(args.input))
+        if args.input
+        else (os.path.dirname(bpy.data.filepath) if bpy.data.filepath else None)
+    )
     qa = qa_check.run(
         objects=[o.name for o in qa_targets],
         profile=resolved_profile,
@@ -2063,6 +2117,7 @@ def run_pipeline(args: argparse.Namespace) -> dict:
         asset_kind=spec_kind or None,
         subcategory=spec_sub,
         include_hidden=inc_hidden,
+        asset_dir=qa_asset_dir,
     )
     metrics = _compute_suncity_metrics(targets, resolved_profile, qa)
     qa.update(metrics)
@@ -2263,11 +2318,20 @@ def run_pipeline(args: argparse.Namespace) -> dict:
                 bg_c = (255, 255, 255) if m_res.get("segmentation_mode") == "studio_backdrop" else (210, 217, 227)
                 _composite_rgba_over_bg(out_alpha_p, out_rgb_p, bg_c)
 
-                # 3D Asset Camera-Space Normal Map Verification (actual 3D mesh normal vs Reference NB3 Normal!)
+                # 3D Asset Camera-Space Normal + Linear Z-Depth + Semantic Per-Zone 3D Deltas (v2.7 / v3.0)
                 ref_nrm_p = _vf_ref_audit.find_reference_normal_map(ref_img_p)
+                ref_dep_p, ref_dep_src = _vf_ref_audit.find_reference_depth_map(ref_img_p, allow_integrated=True)
                 if ref_nrm_p is not None and ref_nrm_p.is_file():
                     out_nrm_p = out_alpha_p.replace("_alpha.png", "_normal.png")
-                    _vf_ref_audit.render_model_camera_normal_map(sc, cam_obj, out_nrm_p, samples=4)
+                    _vf_ref_audit.render_model_camera_normal_map(sc, cam_obj, out_nrm_p, samples=4, engine="eevee")
+                    out_dep_p = out_alpha_p.replace("_alpha.png", "_depth.png")
+                    depth_meta: dict = {}
+                    try:
+                        _vf_ref_audit.render_model_camera_depth_map(
+                            sc, cam_obj, out_dep_p, targets=targets, samples=4, engine="eevee", out_meta=depth_meta
+                        )
+                    except Exception:
+                        out_dep_p = ""
                     c_shift = tuple(m_res.get("core_shift_px") or (0, 0))
                     n_aud = _vf_ref_audit.compute_normal_verification_metrics(
                         str(ref_nrm_p),
@@ -2275,10 +2339,75 @@ def run_pipeline(args: argparse.Namespace) -> dict:
                         core_shift_px=(int(c_shift[0]), int(c_shift[1])),
                         kind=str(spec.get("kind") or "prop"),
                         facing_right=facing_right,
+                        return_arrays=True,
                     )
+                    n_arrs = n_aud.pop("_arrays", None) if isinstance(n_aud, dict) else None
                     m_res["normal_audit"] = n_aud
                     m_res["ref_normal_path"] = str(ref_nrm_p.resolve())
                     m_res["model_normal_path"] = os.path.abspath(out_nrm_p)
+                    if out_dep_p and os.path.isfile(out_dep_p):
+                        m_res["model_depth_path"] = os.path.abspath(out_dep_p)
+                    # Depth / relief audit: independent NB3/ONNX depth vs camera Z-depth, OR integrated Poisson height pair
+                    if ref_dep_src in ("nanobanana", "local_onnx") and ref_dep_p is not None and ref_dep_p.is_file() and out_dep_p and os.path.isfile(out_dep_p):
+                        d_aud = _vf_ref_audit.compute_depth_verification_metrics(
+                            str(ref_dep_p),
+                            out_dep_p,
+                            core_shift_px=(int(c_shift[0]), int(c_shift[1])),
+                            depth_source=ref_dep_src,
+                            return_arrays=True,
+                        )
+                        d_ref_sheet, d_mod_sheet, d_src_sheet = str(ref_dep_p), out_dep_p, ref_dep_src
+                    else:
+                        d_aud = _vf_ref_audit.compute_depth_verification_metrics(
+                            str(ref_nrm_p),
+                            out_nrm_p,
+                            core_shift_px=(int(c_shift[0]), int(c_shift[1])),
+                            depth_source="integrated_from_nanobanana_normal",
+                            return_arrays=True,
+                        )
+                        d_ref_sheet, d_mod_sheet, d_src_sheet = str(ref_nrm_p), out_nrm_p, "integrated_from_nanobanana_normal"
+                    d_arrs = d_aud.pop("_arrays", None) if isinstance(d_aud, dict) else None
+                    m_res["depth_audit"] = d_aud
+                    if ref_dep_p is not None and ref_dep_p.is_file():
+                        m_res["ref_depth_path"] = str(ref_dep_p.resolve())
+                    # Semantic Per-Zone 3D Millimeter & Degree Delta Attribution (enriches Panel 3 badges!)
+                    try:
+                        out_zone_p = out_alpha_p.replace("_alpha.png", "_zone_id.png")
+                        z_res = _vf_ref_audit.render_model_zone_id_map(sc, cam_obj, targets, out_zone_p, engine="eevee")
+                        ref_arr_q = _vf_ref_audit._load_image_rgba(ref_img_p)
+                        r_mask_q, r_bbox_raw, _ = _vf_ref_audit.segment_ref_foreground(ref_img_p)
+                        r_bbox_q = tuple(int(v) for v in r_bbox_raw)
+                        mod_arr_q = _vf_ref_audit._load_image_rgba(out_alpha_p)
+                        _, m_mask_q = _vf_ref_audit.place_tight_bbox_on_canvas(
+                            mod_arr_q, (ref_arr_q.shape[1], ref_arr_q.shape[0]), r_bbox_q
+                        )
+                        if int(c_shift[0]) != 0 or int(c_shift[1]) != 0:
+                            _, m_mask_q = _vf_ref_audit._shift_canvas_and_mask(
+                                np.zeros((ref_arr_q.shape[0], ref_arr_q.shape[1], 3), dtype=np.uint8),
+                                m_mask_q,
+                                int(c_shift[0]),
+                                int(c_shift[1]),
+                            )
+                        sz_deltas = _vf_ref_audit.compute_semantic_zone_3d_deltas(
+                            r_mask_q,
+                            m_mask_q,
+                            ref_bbox=r_bbox_q,
+                            core_shift_px=(int(c_shift[0]), int(c_shift[1])),
+                            zone_id_rgba=out_zone_p if (z_res and z_res.get("ok")) else None,
+                            zone_lookup=(z_res.get("zone_lookup") if isinstance(z_res, dict) else None),
+                            normal_arrays=n_arrs,
+                            depth_arrays=d_arrs,
+                            camera_meta=depth_meta or {"scene_scale": _vf_ref_audit._get_scene_scale_safe(sc)},
+                            ref_length_mm=loadout_len_mm or ref_len_mm,
+                            kind=str(spec.get("kind") or "prop"),
+                            facing_right=facing_right,
+                            top_hotspots=(n_aud.get("top_hotspots") if isinstance(n_aud, dict) else None),
+                        )
+                        m_res["semantic_zone_deltas"] = sz_deltas
+                        if z_res and z_res.get("ok"):
+                            m_res["model_zone_id_path"] = os.path.abspath(out_zone_p)
+                    except Exception:
+                        pass
                     if n_aud.get("available"):
                         diff_nrm_p = out_alpha_p.replace("_alpha.png", "_normal_diff.png")
                         _vf_ref_audit._compose_normal_4panel_via_venv_or_local(
@@ -2287,7 +2416,11 @@ def run_pipeline(args: argparse.Namespace) -> dict:
                             n_aud,
                             diff_nrm_p,
                             core_shift_px=(int(c_shift[0]), int(c_shift[1])),
-                            title=f"3D ASSET NORMAL AUDIT — {os.path.basename(ref_img_p)} [{view_tag.upper()}]",
+                            title=f"3D ASSET NORMAL & DEPTH AUDIT — {os.path.basename(ref_img_p)} [{view_tag.upper()}]",
+                            ref_depth_path=d_ref_sheet,
+                            model_depth_rgba_path=d_mod_sheet,
+                            depth_metrics=d_aud,
+                            depth_source=d_src_sheet,
                         )
                         m_res["normal_diff_path"] = os.path.abspath(diff_nrm_p)
                 return m_res
@@ -2474,7 +2607,7 @@ def run_pipeline(args: argparse.Namespace) -> dict:
                 "per_ref": ref_audit_per_ref,
             }
 
-            # Aggregate 3D Asset Normal Surface Audit & compose stacked `contact_sheet_normal_audit.png`
+            # Aggregate 3D Asset Normal & Depth Surface Audit (role-separated canonical vs secondary) & compose `contact_sheet_normal_audit.png`
             nrm_entries = [
                 r for r in ref_audit_per_ref
                 if isinstance(r.get("normal_audit"), dict) and r["normal_audit"].get("available")
@@ -2496,25 +2629,105 @@ def run_pipeline(args: argparse.Namespace) -> dict:
                         cy_s += a.shape[0] + 10
                     _vf_ref_audit._save_png_rgba(stacked, nrm_sheet_p)
 
-                n_errs = [float(r["normal_audit"]["normal_mean_angular_err_deg"]) for r in nrm_entries]
-                n_meds = [float(r["normal_audit"].get("normal_median_angular_err_deg", r["normal_audit"]["normal_mean_angular_err_deg"])) for r in nrm_entries]
-                n_coss = [float(r["normal_audit"]["normal_cosine_sim"]) for r in nrm_entries]
-                n_crats = [float(r["normal_audit"]["curved_coverage_ratio"]) for r in nrm_entries]
+                def _agg_nrm_subset(sub: list[dict]) -> dict:
+                    if not sub:
+                        return {"count": 0}
+                    s_errs = [float(r["normal_audit"]["normal_mean_angular_err_deg"]) for r in sub]
+                    s_meds = [float(r["normal_audit"].get("normal_median_angular_err_deg", r["normal_audit"]["normal_mean_angular_err_deg"])) for r in sub]
+                    s_coss = [float(r["normal_audit"]["normal_cosine_sim"]) for r in sub]
+                    s_crats = [float(r["normal_audit"]["curved_coverage_ratio"]) for r in sub]
+                    s_mt_mean = [float(r["normal_audit"]["macro_tol_mean_deg"]) for r in sub if r["normal_audit"].get("macro_tol_mean_deg") is not None]
+                    s_mt_med = [float(r["normal_audit"]["macro_tol_med_deg"]) for r in sub if r["normal_audit"].get("macro_tol_med_deg") is not None]
+                    s_mt_p90 = [float(r["normal_audit"]["macro_tol_p90_deg"]) for r in sub if r["normal_audit"].get("macro_tol_p90_deg") is not None]
+                    s_mt_cos = [float(r["normal_audit"]["macro_tol_cos"]) for r in sub if r["normal_audit"].get("macro_tol_cos") is not None]
+                    s_mt_gt45 = [float(r["normal_audit"]["macro_tol_severe_gt45_pct"]) for r in sub if r["normal_audit"].get("macro_tol_severe_gt45_pct") is not None]
+                    s_blob = [float(r["normal_audit"]["max_severe_cluster_pct"]) for r in sub if r["normal_audit"].get("max_severe_cluster_pct") is not None]
+                    s_wt_gt45 = [float(r["normal_audit"]["worst_tile_macro_tol_gt45_pct"]) for r in sub if r["normal_audit"].get("worst_tile_macro_tol_gt45_pct") is not None]
+                    s_wt_mean = [float(r["normal_audit"]["worst_tile_macro_tol_mean_deg"]) for r in sub if r["normal_audit"].get("worst_tile_macro_tol_mean_deg") is not None]
+                    s_pflip = [float(r["normal_audit"]["pitch_sign_flip_pct"]) for r in sub if r["normal_audit"].get("pitch_sign_flip_pct") is not None]
+                    s_cf1 = [
+                        float(r["normal_audit"]["interior_crease_f1"])
+                        for r in sub
+                        if r["normal_audit"].get("interior_crease_applicable") and r["normal_audit"].get("interior_crease_f1") is not None
+                    ]
+                    d_sub = [r["depth_audit"] for r in sub if isinstance(r.get("depth_audit"), dict) and r["depth_audit"].get("available")]
+                    d_indep = [d for d in d_sub if bool(d.get("is_independent_depth"))]
+                    d_eff = d_indep if d_indep else d_sub
+                    d_corrs = [float(d["depth_detrended_corr"]) for d in d_eff if d.get("depth_detrended_corr") is not None]
+                    d_p90s = [float(d["depth_detrended_p90_err"]) for d in d_eff if d.get("depth_detrended_p90_err") is not None]
+                    d_scales = [float(d["depth_protrusion_scale_ratio"]) for d in d_eff if d.get("depth_protrusion_scale_ratio") is not None]
+                    return {
+                        "count": len(sub),
+                        "mean_angular_err_deg": round(float(np.mean(s_errs)), 2),
+                        "median_angular_err_deg": round(float(np.mean(s_meds)), 2),
+                        "max_angular_err_deg": round(max(s_errs), 2),
+                        "mean_cosine_sim": round(float(np.mean(s_coss)), 4),
+                        "min_curved_coverage_ratio": round(min(s_crats), 3),
+                        "macro_tol_mean_deg": round(float(np.mean(s_mt_mean)), 2) if s_mt_mean else None,
+                        "macro_tol_med_deg": round(float(np.mean(s_mt_med)), 2) if s_mt_med else None,
+                        "macro_tol_p90_deg": round(max(s_mt_p90), 2) if s_mt_p90 else None,
+                        "macro_tol_cos": round(float(np.mean(s_mt_cos)), 4) if s_mt_cos else None,
+                        "macro_tol_severe_gt45_pct": round(max(s_mt_gt45), 2) if s_mt_gt45 else None,
+                        "max_severe_cluster_pct": round(max(s_blob), 2) if s_blob else None,
+                        "worst_tile_macro_tol_gt45_pct": round(max(s_wt_gt45), 1) if s_wt_gt45 else None,
+                        "worst_tile_macro_tol_mean_deg": round(max(s_wt_mean), 2) if s_wt_mean else None,
+                        "pitch_sign_flip_pct": round(max(s_pflip), 2) if s_pflip else None,
+                        "interior_crease_f1": round(min(s_cf1), 3) if s_cf1 else None,
+                        "depth_is_independent": bool(d_indep),
+                        "depth_detrended_corr": round(min(d_corrs), 4) if d_corrs else None,
+                        "depth_detrended_p90_err": round(max(d_p90s), 4) if d_p90s else None,
+                        "depth_protrusion_scale_ratio": round(float(np.mean(d_scales)), 3) if d_scales else None,
+                        "any_flat_box_defect": any(bool(r["normal_audit"].get("flat_box_defect")) for r in sub),
+                        "any_localized_3d_defect": any(bool(r["normal_audit"].get("localized_3d_defect")) for r in sub),
+                        "pass_all_3d_form": all(bool(r["normal_audit"].get("pass_3d_form")) for r in sub),
+                    }
+
+                canon_nrm_entries = [r for r in nrm_entries if r in canon_refs]
+                sec_nrm_entries = [r for r in nrm_entries if r not in canon_refs]
+                all_agg = _agg_nrm_subset(nrm_entries)
+                canon_agg = _agg_nrm_subset(canon_nrm_entries)
+                sec_agg = _agg_nrm_subset(sec_nrm_entries)
+
+                # Prefer canonical stats at top-level when canonical studio refs exist so secondary outdoor/variant refs never false-trigger!
+                eff_agg = canon_agg if canon_nrm_entries else all_agg
                 all_hints: list[str] = []
-                for r in nrm_entries:
+                for r in (canon_nrm_entries or nrm_entries):
                     all_hints.extend(list(r["normal_audit"].get("mismatch_hints") or []))
-                qa["reference_audit"]["normal_surface_audit"] = {
-                    "count": len(nrm_entries),
-                    "mean_angular_err_deg": round(float(np.mean(n_errs)), 2),
-                    "median_angular_err_deg": round(float(np.mean(n_meds)), 2),
-                    "max_angular_err_deg": round(max(n_errs), 2),
-                    "mean_cosine_sim": round(float(np.mean(n_coss)), 4),
-                    "min_curved_coverage_ratio": round(min(n_crats), 3),
-                    "any_flat_box_defect": any(bool(r["normal_audit"].get("flat_box_defect")) for r in nrm_entries),
-                    "pass_all_3d_form": all(bool(r["normal_audit"].get("pass_3d_form")) for r in nrm_entries),
-                    "normal_audit_sheet": os.path.abspath(nrm_sheet_p) if os.path.isfile(nrm_sheet_p) else None,
-                    "mismatch_hints": all_hints[:12],
-                }
+                nsa_blk = dict(eff_agg)
+                nsa_blk["count"] = len(nrm_entries)
+                nsa_blk["canonical_count"] = len(canon_nrm_entries)
+                nsa_blk["secondary_count"] = len(sec_nrm_entries)
+                nsa_blk["canonical"] = canon_agg
+                nsa_blk["secondary"] = sec_agg
+                nsa_blk["all_refs"] = all_agg
+                nsa_blk["normal_audit_sheet"] = os.path.abspath(nrm_sheet_p) if os.path.isfile(nrm_sheet_p) else None
+                nsa_blk["mismatch_hints"] = all_hints[:12]
+                qa["reference_audit"]["normal_surface_audit"] = nsa_blk
+
+                # Non-deadlocking QA warning on canonical 3D normal/depth form failures (skipped on outdoor arch buildings!)
+                has_ortho_spec = any(
+                    isinstance(sr, dict)
+                    and (str(sr.get("projection") or "").lower() == "ortho_blueprint" or str(sr.get("view") or "").startswith("ortho_"))
+                    for sr in (spec.get("references") or [])
+                )
+                is_monument_spec = (spec_sub == "civic_monument") or any(k in asset_name.lower() for k in ("monument", "cairn", "statue"))
+                is_outdoor_arch_qa = (spec_kind in ("building", "arch") and not is_monument_spec and not has_ortho_spec) or all(
+                    str(r.get("segmentation_mode") or "") == "outdoor_perspective" for r in ref_audit_per_ref
+                )
+                if not is_outdoor_arch_qa and canon_nrm_entries and (
+                    canon_agg.get("any_flat_box_defect") or not canon_agg.get("pass_all_3d_form", True)
+                ):
+                    top_h_txt = "; ".join(all_hints[:2]) if all_hints else "inspect qa_contact_normal_audit.png"
+                    warn_msg = (
+                        f"normal-3d-form-audit: canonical 3D normal/depth form FAIL "
+                        f"(macro_tol_mean={canon_agg.get('macro_tol_mean_deg')}deg, "
+                        f"max_blob={canon_agg.get('max_severe_cluster_pct')}%, "
+                        f"worst_tile={canon_agg.get('worst_tile_macro_tol_gt45_pct')}%, "
+                        f"crease_F1={canon_agg.get('interior_crease_f1')}, "
+                        f"depth_corr={canon_agg.get('depth_detrended_corr')}) — {top_h_txt}"
+                    )
+                    if warn_msg not in qa["warnings"]:
+                        qa["warnings"].append(warn_msg)
 
         # Underbody / Bottom in same material look
         bottom_dir = _oriented_dir((0.35, -0.35, -0.92), args.forward_axis)
@@ -2863,6 +3076,90 @@ def run_pipeline(args: argparse.Namespace) -> dict:
                     "path": lw_png,
                     "projection": "PERSP",
                 })
+
+            # 2e) Single-Mesh Hybrid Sub-Part & Rim-Junction Close-Up Macros (for unified UGC / prop Handles!)
+            #     Zooms straight onto small fastened hardware (buttons/keepers/emblems) AND the bottom rim/brim
+            #     junction in solid Light-Gray Clay + Wireframe so floating hardware or ugly brim corners are
+            #     IMMEDIATELY visible on Iteration 1!
+            if len(mesh_targets) == 1:
+                from vflib import integrity as _vf_int_h
+                ob_u = mesh_targets[0]
+                bm_u = _vf_int_h._world_bmesh(ob_u, evaluated=False)
+                try:
+                    _vi_u, isls_u = _vf_int_h._connected_islands_data(bm_u)
+                finally:
+                    bm_u.free()
+                if len(isls_u) >= 2:
+                    _ctr_h = (lo + hi) * 0.5
+                    # Sort sub-islands by bounding-box diagonal (smallest hardware first, de-duping X mirrors)
+                    prim_u = max(range(len(isls_u)), key=lambda idx: len(isls_u[idx]["faces"]))
+                    picked_isls: list[tuple[str, dict, Vector]] = []
+                    seen_sym: list[tuple[float, float]] = []
+                    for idx_i, it_i in sorted(
+                        [(k, v) for k, v in enumerate(isls_u) if k != prim_u],
+                        key=lambda kv: (kv[1]["dims"].length, kv[0]),
+                    ):
+                        c_i = it_i["center"]
+                        # Prefer +X side for left/right mirror pairs so we show distinct part types
+                        if c_i.x < -0.015:
+                            continue
+                        if any(abs(abs(c_i.x) - sx) < 0.02 and abs(c_i.y - sy) < 0.02 for sx, sy in seen_sym):
+                            continue
+                        seen_sym.append((abs(c_i.x), c_i.y))
+                        # Tangent grazing camera angle perpendicular to radial vector exposes floating gaps immediately!
+                        rad_xy = Vector((c_i.x - _ctr_h.x, c_i.y - _ctr_h.y, 0.0))
+                        if rad_xy.length > 0.015:
+                            rad_u = rad_xy.normalized()
+                            tan_u = Vector((-rad_u.y, rad_u.x, 0.0)).normalized()
+                            v_dir = (tan_u * 0.85 + rad_u * 0.45 + Vector((0.0, 0.0, 0.18))).normalized()
+                        else:
+                            v_dir = _oriented_dir((0.88, 0.35, 0.12), args.forward_axis)
+                        picked_isls.append((f"ISLAND {idx_i} SEAM", it_i, v_dir))
+                        if len(picked_isls) >= 3:
+                            break
+
+                    # Wireframe overlay copy for the whole handle so seam topology reads crystal-clearly
+                    hw_u = ob_u.copy()
+                    hw_u.data = ob_u.data
+                    hw_u.color = (0.05, 0.06, 0.08, 1.0)
+                    hw_mod = hw_u.modifiers.new("QA_HybridSeamWire", "WIREFRAME")
+                    hw_mod.use_even_offset = False
+                    hw_mod.use_relative_offset = False
+                    hw_mod.use_replace = True
+                    studio_col.objects.link(hw_u)
+                    hw_u.hide_render = True
+                    try:
+                        for mi_idx, (m_lbl, m_isl, m_dir) in enumerate(picked_isls):
+                            m_pad = max(m_isl["dims"].length * 0.65, 0.018)
+                            m_lo = m_isl["center"] - Vector((m_pad, m_pad, m_pad))
+                            m_hi = m_isl["center"] + Vector((m_pad, m_pad, m_pad))
+                            _frame_camera(cam, m_lo, m_hi, m_dir, "PERSP", res_x, res_y)
+                            cam.data.clip_start = 0.001
+                            mc_png = os.path.join(args.out_dir, f"tile_topo_hybrid_clay_{mi_idx:02d}.png")
+                            _render_still(sc, mc_png)
+                            hw_mod.thickness = max(m_pad * 0.006, 0.00018)
+                            hw_u.hide_render = False
+                            mw_png = os.path.join(args.out_dir, f"tile_topo_hybrid_wire_{mi_idx:02d}.png")
+                            _render_still(sc, mw_png)
+                            hw_u.hide_render = True
+                            topology_audit_tiles.append({"label": f"HYBRID CLAY: {m_lbl}", "path": mc_png, "projection": "PERSP"})
+                            topology_audit_tiles.append({"label": f"HYBRID WIRE: {m_lbl}", "path": mw_png, "projection": "PERSP"})
+
+                        # Also render an underside bottom-rim wireframe macro (exposes visor/brim rim connection!)
+                        u_span = max((hi - lo).length * 0.34, 0.06)
+                        u_tgt = Vector((_ctr_h.x + (hi.x - lo.x) * 0.14, hi.y - (hi.y - lo.y) * 0.32, lo.z + (hi.z - lo.z) * 0.18))
+                        u_lo = u_tgt - Vector((u_span, u_span, u_span * 0.6))
+                        u_hi = u_tgt + Vector((u_span, u_span, u_span * 0.6))
+                        _frame_camera(cam, u_lo, u_hi, Vector((0.35, -0.35, -0.86)).normalized(), "PERSP", res_x, res_y)
+                        cam.data.clip_start = 0.001
+                        hw_mod.thickness = max(u_span * 0.0045, 0.00025)
+                        hw_u.hide_render = False
+                        ur_png = os.path.join(args.out_dir, "tile_topo_hybrid_underside_rim_wire.png")
+                        _render_still(sc, ur_png)
+                        hw_u.hide_render = True
+                        topology_audit_tiles.append({"label": "UNDERSIDE RIM WIRE MACRO (BRIM/EDGE FLOW)", "path": ur_png, "projection": "PERSP"})
+                    finally:
+                        bpy.data.objects.remove(hw_u, do_unlink=True)
 
             if topology_audit_tiles:
                 topology_audit_sheet_path = os.path.abspath(os.path.join(args.out_dir, "contact_sheet_topology.png"))

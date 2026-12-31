@@ -18,7 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from . import CAD_ENGINE_DIR, EXAMPLES_DIR, PLUGIN_SRC_DIR, REPO_ROOT, UI_DIR, __version__
+from . import ASSETS_DIR, CAD_ENGINE_DIR, PLUGIN_SRC_DIR, REPO_ROOT, UI_DIR, __version__
 from .bake_guard import (
     build_safe_blender_bake_cmd,
     build_safe_cycles_env,
@@ -133,14 +133,14 @@ def _register_workspace_root(workspace_dir: str) -> list[str]:
         rp = Path(ws).resolve()
         with _WORKSPACE_LOCK:
             _ACTIVE_WORKSPACE_DIR = str(rp)
-            for cand in (rp / "assets" / "models", rp / "examples", rp):
+            for cand in (rp / "assets", rp / "assets" / "models", rp):
                 if cand.is_dir() and cand not in _CUSTOM_SCAN_ROOTS:
                     _CUSTOM_SCAN_ROOTS.append(cand)
     return [str(r) for r in _default_scan_roots()]
 
 
 def _default_scan_roots() -> list[Path]:
-    roots = [EXAMPLES_DIR]
+    roots = [ASSETS_DIR]
     vf_assets = REPO_ROOT / "assets" / "models"
     if vf_assets.is_dir() and vf_assets not in roots:
         roots.append(vf_assets)
@@ -410,6 +410,7 @@ def _collect_stage0_intel(sub: Path, qa_file: Path | None) -> tuple[dict[str, An
         ("normal_audit", "3D Normal Audit", ("qa_contact_normal_audit.png", "contact_sheet_normal_audit.png")),
         ("normal_verification", "Normal Verification", ("normal_verification.png",)),
         ("topology", "Topology & Clay Seams", ("contact_sheet_topology.png", "qa_contact_topology.png")),
+        ("seam_macros", "Seam & Joint Macros", ("contact_sheet_seam_macros.png", "qa_contact_seam_macros.png")),
     )
     audit_sheets: list[dict[str, str]] = []
     extra_images: list[dict[str, str]] = []
@@ -523,7 +524,7 @@ def discover_assets() -> list[dict[str, Any]]:
             continue
         source_label = (
             "Velum Forge Workspace"
-            if root == EXAMPLES_DIR
+            if root == ASSETS_DIR
             else root.parent.parent.name
             if root.name == "models"
             else root.name
@@ -629,6 +630,8 @@ def discover_assets() -> list[dict[str, Any]]:
                                 lbl = "Normal Verification"
                             elif im.stem in ("qa_contact_topology", "contact_sheet_topology"):
                                 lbl = "Topology & Clay Seams"
+                            elif im.stem in ("qa_contact_seam_macros", "contact_sheet_seam_macros"):
+                                lbl = "Seam & Joint Macros"
                             elif im.stem.startswith("refcam_"):
                                 lbl = "Matched " + im.stem.replace("_", " ").title()
                             else:
@@ -648,7 +651,7 @@ def discover_assets() -> list[dict[str, Any]]:
                     return (0, item["label"])
                 if "ref vs model" in lo_l:
                     return (1, item["label"])
-                if any(k in lo_l for k in ("3d normal audit", "normal verification", "topology")):
+                if any(k in lo_l for k in ("3d normal audit", "normal verification", "topology", "seam & joint macros")):
                     return (2, item["label"])
                 if "streetview" in lo_l:
                     return (3, item["label"])
@@ -1628,7 +1631,7 @@ class StudioHandler(BaseHTTPRequestHandler):
                     review_loop["enabled"] = True
                 review_loop["strict_ten"] = True
                 review_loop["target_score"] = 10.0
-            parent_dir = Path(str(body.get("parent_dir") or EXAMPLES_DIR)).resolve()
+            parent_dir = Path(str(body.get("parent_dir") or ASSETS_DIR)).resolve()
             asset_dir = parent_dir / slug
             asset_dir.mkdir(parents=True, exist_ok=True)
 
@@ -2054,7 +2057,7 @@ class StudioHandler(BaseHTTPRequestHandler):
         if route == "/api/scaffold":
             kind = str(body.get("kind") or "prop")
             name = str(body.get("name") or "new_asset")
-            parent = str(body.get("parent_dir") or EXAMPLES_DIR)
+            parent = str(body.get("parent_dir") or ASSETS_DIR)
             res = scaffold_asset(
                 kind,
                 name,

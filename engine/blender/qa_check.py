@@ -95,15 +95,38 @@ def _material_issues(ob):
     return out
 
 
+_SHADING_ONLY_MOD_TYPES = {"EDGE_SPLIT", "WEIGHTED_NORMAL"}
+
+
 def _mesh_world(ob, use_mods):
-    """bmesh of the (evaluated) object in world space, triangulated copy kept separately."""
+    """bmesh of the (evaluated) object in world space, triangulated copy kept separately.
+
+    v3.3: Shading-only modifiers (`EDGE_SPLIT`, `WEIGHTED_NORMAL`) are excluded from
+    topological evaluation so non-destructive `EDGE_SPLIT` never produces false
+    `boundary_edges`, `duplicate_verts`, or fragmented islands during QA!
+    """
     bm = bmesh.new()
     if use_mods:
-        try:
-            dg = bpy.context.evaluated_depsgraph_get()
-            bm.from_object(ob, dg)
-        except (RuntimeError, ValueError):
+        active_mods = [md for md in ob.modifiers if getattr(md, "show_viewport", True)]
+        topo_mods = [md for md in active_mods if md.type not in _SHADING_ONLY_MOD_TYPES]
+        if not topo_mods:
             bm.from_mesh(ob.data)
+        else:
+            split_mods = [md for md in active_mods if md.type == "EDGE_SPLIT"]
+            try:
+                for sm in split_mods:
+                    sm.show_viewport = False
+                if split_mods:
+                    bpy.context.view_layer.update()
+                dg = bpy.context.evaluated_depsgraph_get()
+                bm.from_object(ob, dg)
+            except (RuntimeError, ValueError):
+                bm.from_mesh(ob.data)
+            finally:
+                for sm in split_mods:
+                    sm.show_viewport = True
+                if split_mods:
+                    bpy.context.view_layer.update()
     else:
         bm.from_mesh(ob.data)
     bm.transform(ob.matrix_world)
@@ -224,20 +247,49 @@ def _tri_2d_overlap_ratio(a1, b1, c1, n1, a2, b2, c2):
     return _poly_area_2d(clipped) / min_area
 
 
-def _run_fast_zfighting_check(obs, verts, tris, tri_meta, obj_aabb, obj_proto_key, eps=0.0010):
+def _run_fast_zfighting_check(obs, verts, tris, tri_meta, obj_aabb, obj_proto_key, eps=0.0010, *, profile=None, island_closed=None):
     """Fast prototype-deduplicated intra-mesh + AABB-filtered inter-mesh curved/planar Z-fighting check.
 
     Detects BOTH concentric cylindrical overlap (e.g. HVAC fan shroud/motor sawtooth z-fighting)
-    AND planar coplanar overlap (e.g. forged wheel hub / brake rotor hat z-fighting):
-    - Centroid/plane distance `<= max(eps, 1.0 mm)` (same-facing) or `<= 0.5 mm` (opposite-facing coplanar)
-    - Normals parallel or anti-parallel within `8 deg`
+    AND planar coplanar overlap (e.g. forged wheel hub / stairwell fascia overlapping ceiling/floor slabs):
+    - Centroid/plane distance `<= max(eps, 1.0 mm * sc)` (same-facing) or `<= 0.5 mm * sc` (opposite-facing coplanar)
+    - v3.3: For large architectural panels (both tris `>= 0.01 m^2 * sc^2`, parallel within `4 deg`, 2D overlap
+      area `>= 0.0025 m^2 * sc^2`), catches same-facing coplanar overlaps up to `2.5 mm * sc` (like stairwell
+      fascia overlapping slab rims) while preserving `1.5–2.0 mm` small-part mechanical clearances & reveals!
     - 2D projected triangle footprints overlap by `>= 10%`
-    Cleanly allows intentional `>= 1.5–2.0 mm` architectural reveals & mechanical clearances!
+    Cleanly exempts flush anti-parallel mating between distinct closed islands inside a `"hybrid"` assembly
+    object (`vf_assembly_mode="hybrid"` / `roblox-ugc` Handle) while keeping same-facing & same-island
+    Z-fighting 100% strict!
     """
-    zf_eps = max(float(eps), 0.0010)
-    anti_eps = 0.0005
+    sc = (
+        float(vf_integrity.get_scene_scale_factor())
+        if hasattr(vf_integrity, "get_scene_scale_factor")
+        else 1.0
+    )
+    sc = max(1e-4, sc)
+    zf_eps = max(float(eps), 0.0010 * sc)
+    arch_panel_eps = max(zf_eps, 0.0025 * sc)
+    anti_eps = 0.0005 * sc
+    large_tri_area = 0.01 * sc * sc
+    large_ov_area = 0.0025 * sc * sc
+    large_edge_sq = (0.50 * sc) ** 2
     cos_8deg = math.cos(math.radians(8.0))
+    cos_4deg = math.cos(math.radians(4.0))
     n_obs = len(obs)
+    obj_is_hybrid = [
+        (
+            vf_integrity.resolve_assembly_mode(o, profile=profile) == "hybrid"
+            if hasattr(vf_integrity, "resolve_assembly_mode")
+            else (
+                str(o.get("vf_assembly_mode") or "").strip().lower() == "hybrid"
+                or bool(o.get("vf_ugc_type"))
+                or str(o.get("vf_asset_set") or "").strip().lower() == "ugc_handle"
+                or str(profile or "").strip().lower() == "roblox-ugc"
+            )
+        )
+        for o in obs
+    ]
+    isl_closed_map = island_closed or {}
 
     # Group global triangle indices per object
     obj_tri_indices = [[] for _ in range(n_obs)]
@@ -254,7 +306,7 @@ def _run_fast_zfighting_check(obs, verts, tris, tri_meta, obj_aabb, obj_proto_ke
             else:
                 seen_proto.add(pkey)
 
-    # Find AABB-overlapping object pairs
+    # Find AABB-overlapping object pairs (padded by arch_panel_eps for large coplanar arch panels)
     overlap_pairs = []
     has_neighbor = [False] * n_obs
     for i in range(n_obs):
@@ -268,9 +320,9 @@ def _run_fast_zfighting_check(obs, verts, tris, tri_meta, obj_aabb, obj_proto_ke
                 continue
             lo_j, hi_j = obj_aabb[j]
             if (
-                lo_i.x - zf_eps <= hi_j.x and hi_i.x + zf_eps >= lo_j.x
-                and lo_i.y - zf_eps <= hi_j.y and hi_i.y + zf_eps >= lo_j.y
-                and lo_i.z - zf_eps <= hi_j.z and hi_i.z + zf_eps >= lo_j.z
+                lo_i.x - arch_panel_eps <= hi_j.x and hi_i.x + arch_panel_eps >= lo_j.x
+                and lo_i.y - arch_panel_eps <= hi_j.y and hi_i.y + arch_panel_eps >= lo_j.y
+                and lo_i.z - arch_panel_eps <= hi_j.z and hi_i.z + arch_panel_eps >= lo_j.z
             ):
                 overlap_pairs.append((i, j))
                 has_neighbor[i] = True
@@ -314,21 +366,30 @@ def _run_fast_zfighting_check(obs, verts, tris, tri_meta, obj_aabb, obj_proto_ke
             return
         a1, b1, c1 = verts[t1[0]], verts[t1[1]], verts[t1[2]]
         a2, b2, c2 = verts[t2[0]], verts[t2[1]], verts[t2[2]]
+        area1 = 0.5 * (b1 - a1).cross(c1 - a1).length
+        area2 = 0.5 * (b2 - a2).cross(c2 - a2).length
+        is_large_same = (d >= cos_4deg and area1 >= large_tri_area and area2 >= large_tri_area)
+        eff_eps = arch_panel_eps if is_large_same else zf_eps
         cen1 = (a1 + b1 + c1) / 3.0
         cen2 = (a2 + b2 + c2) / 3.0
         pd1 = abs((cen1 - a2).dot(n2))
-        if pd1 > zf_eps:
+        if pd1 > eff_eps:
             return
         pd2 = abs((cen2 - a1).dot(n1))
-        if pd2 > zf_eps:
+        if pd2 > eff_eps:
             return
-        if _tri_2d_overlap_ratio(a1, b1, c1, n1, a2, b2, c2) < 0.10:
+        ov_ratio = _tri_2d_overlap_ratio(a1, b1, c1, n1, a2, b2, c2)
+        if ov_ratio < 0.10:
             return
+        if is_large_same and max(pd1, pd2) > zf_eps:
+            # For >1mm..<=2.5mm arch panel overlap, require meaningful 2D overlap area
+            if ov_ratio * min(area1, area2) < large_ov_area:
+                return
 
         pair = (ti, tj) if ti < tj else (tj, ti)
         oi, oj = tri_meta[ti][0], tri_meta[tj][0]
         if d > 0.0:
-            # Parallel same-facing overlapping faces within <= zf_eps (1.0 mm) & 8 deg -> ALWAYS z-fighting!
+            # Parallel same-facing overlapping faces -> ALWAYS z-fighting!
             zf_pairs.add(pair)
         else:
             # Anti-parallel opposite-facing faces: ignore legitimate >= 0.5 mm thin solid sheets (back-to-back outer skins)
@@ -337,10 +398,22 @@ def _run_fast_zfighting_check(obs, verts, tris, tri_meta, obj_aabb, obj_proto_ke
                 return
             if _is_flush_floor_rest_contact(obs, oi, n1, oj, n2):
                 return
-            if oi == oj and abs(s_off) <= anti_eps:
-                # Zero-thickness doubled/collapsed sheet inside the SAME mesh
+            gid_i, gid_j = tri_meta[ti][1], tri_meta[tj][1]
+            if oi == oj and gid_i == gid_j and abs(s_off) <= anti_eps:
+                # Zero-thickness doubled/collapsed sheet inside the SAME connected island
                 zf_pairs.add(pair)
             elif abs(s_off) <= anti_eps:
+                # Distinct closed watertight islands meeting flush back-to-back inside a hybrid assembly object
+                # (e.g. seated UGC sub-parts) -> exempt from spurious hidden-face warnings, matching modular parity!
+                if (
+                    oi == oj
+                    and gid_i != gid_j
+                    and obj_is_hybrid[oi]
+                    and float(d) <= -0.985
+                    and isl_closed_map.get(gid_i, True)
+                    and isl_closed_map.get(gid_j, True)
+                ):
+                    return
                 contact_pairs.add(pair)
 
     # Phase A: Intra-mesh Z-fighting (prototype-deduplicated!)
@@ -361,16 +434,21 @@ def _run_fast_zfighting_check(obs, verts, tris, tri_meta, obj_aabb, obj_proto_ke
             if n1.length < 0.5:
                 continue
             a1, b1, c1 = verts[tris[ti][0]], verts[tris[ti][1]], verts[tris[ti][2]]
+            is_large_t = (0.5 * (b1 - a1).cross(c1 - a1).length) >= large_tri_area
+            probe_eps = arch_panel_eps if is_large_t else zf_eps
             cen = (a1 + b1 + c1) / 3.0
-            hits = bvh_o.find_nearest_range(cen, zf_eps)
+            hits = bvh_o.find_nearest_range(cen, probe_eps)
             for _, _, loc_j, _ in hits:
                 if loc_j is None or loc_j == loc_i:
                     continue
                 _test_pair(ti, gtis[loc_j])
-            # For large architectural triangles (> 0.50m edge), also probe mid-lerp points
-            if (b1 - a1).length_squared > 0.25 or (c1 - a1).length_squared > 0.25:
-                for p_sub in (cen.lerp(a1, 0.55), cen.lerp(b1, 0.55), cen.lerp(c1, 0.55)):
-                    for _, _, loc_j, _ in bvh_o.find_nearest_range(p_sub, zf_eps):
+            # For large architectural triangles (> 0.50m edge), also probe mid-lerp & edge midpoints
+            if (b1 - a1).length_squared > large_edge_sq or (c1 - a1).length_squared > large_edge_sq:
+                for p_sub in (
+                    cen.lerp(a1, 0.55), cen.lerp(b1, 0.55), cen.lerp(c1, 0.55),
+                    (a1 + b1) * 0.5, (b1 + c1) * 0.5, (c1 + a1) * 0.5,
+                ):
+                    for _, _, loc_j, _ in bvh_o.find_nearest_range(p_sub, probe_eps):
                         if loc_j is None or loc_j == loc_i:
                             continue
                         _test_pair(ti, gtis[loc_j])
@@ -379,12 +457,12 @@ def _run_fast_zfighting_check(obs, verts, tris, tri_meta, obj_aabb, obj_proto_ke
     for oi, oj in overlap_pairs:
         lo_i, hi_i = obj_aabb[oi]
         lo_j, hi_j = obj_aabb[oj]
-        ov_lo_x = max(lo_i.x, lo_j.x) - zf_eps
-        ov_hi_x = min(hi_i.x, hi_j.x) + zf_eps
-        ov_lo_y = max(lo_i.y, lo_j.y) - zf_eps
-        ov_hi_y = min(hi_i.y, hi_j.y) + zf_eps
-        ov_lo_z = max(lo_i.z, lo_j.z) - zf_eps
-        ov_hi_z = min(hi_i.z, hi_j.z) + zf_eps
+        ov_lo_x = max(lo_i.x, lo_j.x) - arch_panel_eps
+        ov_hi_x = min(hi_i.x, hi_j.x) + arch_panel_eps
+        ov_lo_y = max(lo_i.y, lo_j.y) - arch_panel_eps
+        ov_hi_y = min(hi_i.y, hi_j.y) + arch_panel_eps
+        ov_lo_z = max(lo_i.z, lo_j.z) - arch_panel_eps
+        ov_hi_z = min(hi_i.z, hi_j.z) + arch_panel_eps
 
         # Iterate triangles of the smaller mesh inside the overlap box, query BVH of the larger mesh
         if len(obj_tri_indices[oi]) <= len(obj_tri_indices[oj]):
@@ -410,13 +488,18 @@ def _run_fast_zfighting_check(obs, verts, tris, tri_meta, obj_aabb, obj_proto_ke
                 or max(a1.z, b1.z, c1.z) < ov_lo_z or min(a1.z, b1.z, c1.z) > ov_hi_z
             ):
                 continue
+            is_large_t = (0.5 * (b1 - a1).cross(c1 - a1).length) >= large_tri_area
+            probe_eps = arch_panel_eps if is_large_t else zf_eps
             cen = (a1 + b1 + c1) / 3.0
-            for _, _, loc_j, _ in bvh_dst.find_nearest_range(cen, zf_eps):
+            for _, _, loc_j, _ in bvh_dst.find_nearest_range(cen, probe_eps):
                 if loc_j is not None:
                     _test_pair(ti, dst_gtis[loc_j])
-            if do_sub and ((b1 - a1).length_squared > 0.25 or (c1 - a1).length_squared > 0.25):
-                for p_sub in (cen.lerp(a1, 0.55), cen.lerp(b1, 0.55), cen.lerp(c1, 0.55)):
-                    for _, _, loc_j, _ in bvh_dst.find_nearest_range(p_sub, zf_eps):
+            if do_sub and ((b1 - a1).length_squared > large_edge_sq or (c1 - a1).length_squared > large_edge_sq):
+                for p_sub in (
+                    cen.lerp(a1, 0.55), cen.lerp(b1, 0.55), cen.lerp(c1, 0.55),
+                    (a1 + b1) * 0.5, (b1 + c1) * 0.5, (c1 + a1) * 0.5,
+                ):
+                    for _, _, loc_j, _ in bvh_dst.find_nearest_range(p_sub, probe_eps):
                         if loc_j is not None:
                             _test_pair(ti, dst_gtis[loc_j])
 
@@ -428,7 +511,12 @@ def _uv_stats(ob, bm_local):
     if not me.uv_layers:
         return {"uv_maps": 0}
     uv = bm_local.loops.layers.uv.active
+    zlay = bm_local.faces.layers.int.get("vf_zone_id")
+    rlay = bm_local.faces.layers.int.get("vf_subpart_role")
     oob = total = zero = 0
+    zero_zone_counts: Counter = Counter()
+    zero_zone_sum = defaultdict(lambda: Vector((0.0, 0.0, 0.0)))
+    zero_zone_n: Counter = Counter()
     n = 128
     # coarse raster: a cell is used when its centre lies in a face, overlapped when in 2+ faces.
     # Fixed-size arrays: memory does not grow with faces stacked on the same cells.
@@ -445,6 +533,12 @@ def _uv_stats(ob, bm_local):
                  for i in range(len(pts)))
         if abs(a2) < 1e-12:
             zero += 1
+            zid = int(f[zlay]) if zlay is not None else 0
+            rcode = int(f[rlay]) if rlay is not None else 0
+            zkey = (zid, rcode, int(f.material_index))
+            zero_zone_counts[zkey] += 1
+            zero_zone_sum[zkey] += f.calc_center_median()
+            zero_zone_n[zkey] += 1
             continue
         xs, ys = [p.x for p in pts], [p.y for p in pts]
         x0, x1 = max(0, int(min(xs) * n)), min(n, int(max(xs) * n) + 1)
@@ -463,9 +557,27 @@ def _uv_stats(ob, bm_local):
         win[inside & (win < 0)] = f.index
     used = int((owner >= 0).sum())
     overlap = int(over.sum())
-    return {"uv_maps": len(me.uv_layers), "uv_oob_pct": round(100 * oob / max(total, 1), 2),
-            "uv_zero_area_faces": zero, "uv_overlap_pct": round(100 * overlap / max(used, 1), 2),
-            "uv_coverage_pct": round(100 * used / n / n, 1)}
+    res = {"uv_maps": len(me.uv_layers), "uv_oob_pct": round(100 * oob / max(total, 1), 2),
+           "uv_zero_area_faces": zero, "uv_overlap_pct": round(100 * overlap / max(used, 1), 2),
+           "uv_coverage_pct": round(100 * used / n / n, 1)}
+    if zero > 0:
+        zmap = vf_integrity.parse_obj_zone_names(ob) if hasattr(vf_integrity, "parse_obj_zone_names") else {}
+        z_rows = []
+        for (zid, rcode, mat_i), cnt in zero_zone_counts.most_common(6):
+            zname = (
+                vf_integrity.resolve_zone_label(ob, zid, zmap, subpart_role_code=rcode, mat_index=mat_i)
+                if hasattr(vf_integrity, "resolve_zone_label")
+                else f"{ob.name}:untagged"
+            )
+            loc_c = zero_zone_sum[(zid, rcode, mat_i)] / max(1, zero_zone_n[(zid, rcode, mat_i)])
+            z_rows.append({
+                "zone": zname,
+                "zone_id": zid,
+                "faces": int(cnt),
+                "loc_centroid": [float(loc_c.x), float(loc_c.y), float(loc_c.z)],
+            })
+        res["uv_zero_area_zones"] = z_rows
+    return res
 
 
 def _is_flush_floor_rest_contact(obs, oi, n_i, oj, n_j):
@@ -613,11 +725,34 @@ def _pairwise_clip_ignore_pairs(obs):
     def _is_arch_embed_pair(oa, ob_) -> bool:
         ra = str(oa.get("vf_arch_role") or "").strip().lower()
         rb = str(ob_.get("vf_arch_role") or "").strip().lower()
-        a_wall = ra in _WALL_ROLES or bool(oa.get("vf_is_wall_shell"))
-        b_wall = rb in _WALL_ROLES or bool(ob_.get("vf_is_wall_shell"))
-        a_emb = ra in _EMBED_ARCH_ROLES or bool(oa.get("vf_door_leaf")) or bool(oa.get("vf_bay_door"))
-        b_emb = rb in _EMBED_ARCH_ROLES or bool(ob_.get("vf_door_leaf")) or bool(ob_.get("vf_bay_door"))
-        return (a_wall and b_emb) or (b_wall and a_emb)
+        a_wall = ra in _WALL_ROLES or bool(oa.get("vf_is_wall_shell")) or vf_integrity._is_wall_shell_candidate(oa)
+        b_wall = rb in _WALL_ROLES or bool(ob_.get("vf_is_wall_shell")) or vf_integrity._is_wall_shell_candidate(ob_)
+        a_emb = (
+            ra in _EMBED_ARCH_ROLES
+            or bool(oa.get("vf_door_leaf"))
+            or bool(oa.get("vf_door_frame"))
+            or bool(oa.get("vf_window_role"))
+            or bool(oa.get("vf_bay_door"))
+        )
+        b_emb = (
+            rb in _EMBED_ARCH_ROLES
+            or bool(ob_.get("vf_door_leaf"))
+            or bool(ob_.get("vf_door_frame"))
+            or bool(ob_.get("vf_window_role"))
+            or bool(ob_.get("vf_bay_door"))
+        )
+        if (a_wall and b_emb) or (b_wall and a_emb):
+            return True
+        # Door hardware (hinges/handles/kickplates) seated cleanly on its parent door leaf / frame
+        if bool(oa.get("vf_door_hardware")) and (
+            bool(ob_.get("vf_door_leaf")) or bool(ob_.get("vf_door_frame"))
+        ):
+            return True
+        if bool(ob_.get("vf_door_hardware")) and (
+            bool(oa.get("vf_door_leaf")) or bool(oa.get("vf_door_frame"))
+        ):
+            return True
+        return False
 
     ign = set()
     n = len(obs)
@@ -645,13 +780,21 @@ def _pairwise_clip_ignore_pairs(obs):
 
 def run(objects=None, profile="game", eps=0.001, tol=0.002, no_modifiers=False, max_tris=300000,
         uv=True, detail_tier="standard", detail_overrides=None, ugc_type=None, siblings=False,
-        asset_kind=None, subcategory=None, include_hidden: bool = False, **_):
+        asset_kind=None, subcategory=None, include_hidden: bool = False, asset_dir=None, **_):
     bx.object_mode()
     sev = PROFILES[profile]
+    def _qa_ignored(ob) -> bool:
+        return bool(ob.get("vf_ignore_qa")) or bool(ob.get("vf_no_export"))
+
+    _ignored_col_objs = set()
+    for _col in bpy.data.collections:
+        if bool(_col.get("vf_ignore_qa")) or bool(_col.get("vf_no_export")):
+            _ignored_col_objs.update(_col.all_objects)
+
     if objects:
-        obs = [o for o in bx.objects(objects) if o.type == "MESH"]
+        obs = [o for o in bx.objects(objects) if o.type == "MESH" and not _qa_ignored(o) and o not in _ignored_col_objs]
     elif include_hidden:
-        _excl_cols = set()
+        _excl_cols = set(_ignored_col_objs)
         for _col in bpy.data.collections:
             _cn = _col.name
             if (
@@ -665,17 +808,24 @@ def run(objects=None, profile="game", eps=0.001, tol=0.002, no_modifiers=False, 
             o for o in bpy.context.scene.objects
             if o.type == "MESH"
             and o not in _excl_cols
+            and not _qa_ignored(o)
             and not o.name.startswith("VF_")
             and not o.name.startswith("Ref_")
         ]
     else:
-        obs = [o for o in bx.objects(objects) if o.type == "MESH"]
+        obs = [o for o in bx.objects(objects) if o.type == "MESH" and not _qa_ignored(o) and o not in _ignored_col_objs]
     if not obs:
         raise ValueError("no mesh objects to check")
     has_visible_hero = any(not o.hide_render for o in obs)
     if isinstance(detail_overrides, str):
         detail_overrides = json.loads(detail_overrides) if detail_overrides.strip() else None
     errors, warnings, per = [], [], {}
+    diagnostics: list[dict] = []
+    _prev_diag_sink = (
+        vf_integrity.begin_diagnostics_collection(diagnostics)
+        if hasattr(vf_integrity, "begin_diagnostics_collection")
+        else None
+    )
 
     def flag(key, msg):
         s = sev.get(key)
@@ -684,8 +834,27 @@ def run(objects=None, profile="game", eps=0.001, tol=0.002, no_modifiers=False, 
         elif s == "w":
             warnings.append(msg)
 
+    try:
+        return _run_body(
+            obs=obs, profile=profile, sev=sev, eps=eps, tol=tol, no_modifiers=no_modifiers,
+            max_tris=max_tris, uv=uv, detail_tier=detail_tier, detail_overrides=detail_overrides,
+            ugc_type=ugc_type, siblings=siblings, asset_kind=asset_kind, subcategory=subcategory,
+            include_hidden=include_hidden, asset_dir=asset_dir, has_visible_hero=has_visible_hero,
+            errors=errors, warnings=warnings, per=per, diagnostics=diagnostics, flag=flag,
+        )
+    finally:
+        if hasattr(vf_integrity, "end_diagnostics_collection"):
+            vf_integrity.end_diagnostics_collection(_prev_diag_sink)
+
+
+def _run_body(
+    *, obs, profile, sev, eps, tol, no_modifiers, max_tris, uv, detail_tier, detail_overrides,
+    ugc_type, siblings, asset_kind, subcategory, include_hidden, asset_dir, has_visible_hero,
+    errors, warnings, per, diagnostics, flag,
+):
     # ---- gather world-space triangles of all objects --------------------------------
     verts, tris, tri_meta = [], [], []      # tri_meta: (obj_i, island_gid, normal)
+    tri_zone_info = []                       # parallel (zone_id, subpart_role_code, mat_index) — O(1) int tuple per tri
     island_info = {}                         # gid -> dict(ob, verts, tris, bbox)
     mesh_topo_cache = {}                     # ob.data.as_pointer() -> mesh-local counts & uv stats
     obj_aabb = []                            # per-object world AABB (lo, hi)
@@ -714,7 +883,13 @@ def run(objects=None, profile="game", eps=0.001, tol=0.002, no_modifiers=False, 
         m["islands"] = n_isl
 
         me_ptr = ob.data.as_pointer() if ob.data is not None else 0
-        is_unmod = bool(no_modifiers or not ob.modifiers)
+        is_unmod = bool(
+            no_modifiers
+            or not any(
+                getattr(md, "show_viewport", True) and md.type not in _SHADING_ONLY_MOD_TYPES
+                for md in ob.modifiers
+            )
+        )
         s = ob.scale
         obj_proto_key.append(
             (me_ptr, round(s.x, 4), round(s.y, 4), round(s.z, 4))
@@ -753,6 +928,8 @@ def run(objects=None, profile="game", eps=0.001, tol=0.002, no_modifiers=False, 
         bm_t = bm.copy()
         bmesh.ops.triangulate(bm_t, faces=bm_t.faces[:])
         bm_t.verts.ensure_lookup_table()
+        zlay_t = bm_t.faces.layers.int.get("vf_zone_id")
+        rlay_t = bm_t.faces.layers.int.get("vf_subpart_role")
         # signed volume about a point of the island itself: about the world origin, float32
         # cancellation turns small parts far from it (3 mm parts 2 m out) "inside out"
         ref = {}
@@ -765,6 +942,11 @@ def run(objects=None, profile="game", eps=0.001, tol=0.002, no_modifiers=False, 
             vol[g] += a.dot(b.cross(c)) / 6.0
             tris.append(tuple(base_v + v.index for v in f.verts))
             tri_meta.append((oi, gid_base + g, f.normal.copy()))
+            tri_zone_info.append((
+                int(f[zlay_t]) if zlay_t is not None else 0,
+                int(f[rlay_t]) if rlay_t is not None else 0,
+                int(f.material_index),
+            ))
         bm_t.free()
         m["inside_out_islands"] = sum(1 for g in range(n_isl) if closed[g] and vol[g] < -1e-9)
         if cached is None and me_ptr:
@@ -832,7 +1014,49 @@ def run(objects=None, profile="game", eps=0.001, tol=0.002, no_modifiers=False, 
                 flag("uv", f"{ob.name}: no UV map")
             else:
                 if m["uv_zero_area_faces"]:
-                    flag("uv", f"{ob.name}: {m['uv_zero_area_faces']} zero-area UV faces")
+                    raw_z_rows = m.get("uv_zero_area_zones") or []
+                    z_rows = []
+                    mw_ob = ob.matrix_world
+                    for zr in raw_z_rows:
+                        loc_c = zr.get("loc_centroid")
+                        if loc_c is not None:
+                            w_c = mw_ob @ Vector(loc_c)
+                            cen_mm = (
+                                vf_integrity.world_pt_to_mm(w_c)
+                                if hasattr(vf_integrity, "world_pt_to_mm")
+                                else [round(w_c.x * 1000.0, 2), round(w_c.y * 1000.0, 2), round(w_c.z * 1000.0, 2)]
+                            )
+                        else:
+                            cen_mm = zr.get("centroid_mm")
+                        z_rows.append({
+                            "zone": zr["zone"],
+                            "zone_id": zr["zone_id"],
+                            "faces": zr["faces"],
+                            "centroid_mm": cen_mm,
+                        })
+                    if z_rows:
+                        m["uv_zero_area_zones"] = z_rows
+                    z_sfx = ""
+                    if z_rows:
+                        top_z = z_rows[0]
+                        z_sfx = (
+                            vf_integrity.format_zone_tag(top_z["zone"], top_z.get("centroid_mm"))
+                            if hasattr(vf_integrity, "format_zone_tag")
+                            else f" [zone={top_z['zone']}]"
+                        )
+                        if hasattr(vf_integrity, "emit_diagnostic"):
+                            for zr in z_rows:
+                                vf_integrity.emit_diagnostic(
+                                    audit="uv-zero-area",
+                                    severity="error" if sev.get("uv") == "e" else "warning",
+                                    obj_name=ob.name,
+                                    zone=zr["zone"],
+                                    zone_ids=[zr["zone_id"]] if zr.get("zone_id", 0) > 0 else [],
+                                    count=zr["faces"],
+                                    centroid_mm=zr.get("centroid_mm"),
+                                    detail=f"{zr['faces']} zero-area UV face(s)",
+                                )
+                    flag("uv", f"{ob.name}: {m['uv_zero_area_faces']} zero-area UV faces" + z_sfx)
                 if m["uv_oob_pct"] > 0 and profile in ("roblox", "roblox-ugc"):
                     flag("uv", f"{ob.name}: {m['uv_oob_pct']}% UVs outside 0-1")
                 if m["uv_overlap_pct"] > 5:
@@ -862,9 +1086,15 @@ def run(objects=None, profile="game", eps=0.001, tol=0.002, no_modifiers=False, 
             )
         per[ob.name] = m
 
-    # ---- detail consistency & architectural integrity audits (ALWAYS run before max_tris skip!) ----
+    # ---- detail consistency & dynamic budget-density vs reference audits ----
+    eff_budget_cap = TRI_LIMIT.get(profile) or (int(max_tris) if max_tris and int(max_tris) > 0 else None)
     det_res = vf_integrity.audit_detail_consistency(
-        obs, detail_tier=detail_tier, detail_overrides=detail_overrides
+        obs,
+        detail_tier=detail_tier,
+        detail_overrides=detail_overrides,
+        max_tris=eff_budget_cap,
+        profile=profile,
+        asset_dir=asset_dir,
     )
     resolved_tier = str(det_res.get("tier") or detail_tier or "standard")
     for ob_name, d_metrics in (det_res.get("objects") or {}).items():
@@ -876,6 +1106,18 @@ def run(objects=None, profile="game", eps=0.001, tol=0.002, no_modifiers=False, 
         flag("det", f"detail-consistency: {msg}")
     for msg in det_res.get("warnings") or []:
         warnings.append(f"detail-consistency: {msg}")
+
+    budget_density_res = vf_integrity.audit_budget_density_vs_reference(
+        obs,
+        detail_result=det_res,
+        max_tris=eff_budget_cap,
+        profile=profile,
+        asset_dir=asset_dir,
+    )
+    for msg in budget_density_res.get("errors") or []:
+        flag("det", f"budget-density-audit: {msg}")
+    for msg in budget_density_res.get("warnings") or []:
+        warnings.append(f"budget-density-audit: {msg}")
 
     door_viols = vf_integrity.audit_door_openings(obs)
     for msg in door_viols:
@@ -889,29 +1131,74 @@ def run(objects=None, profile="game", eps=0.001, tol=0.002, no_modifiers=False, 
     for msg in frame_viols:
         flag("arch", f"frame-audit: {msg}")
 
+    is_explicit_non_building = (
+        str(asset_kind or "").strip().lower() in ("weapon", "ugc", "vehicle", "organic", "prop", "retexture", "cad")
+        or str(profile or "").strip().lower() == "roblox-ugc"
+        or any(bool(o.get("vf_ugc_type")) for o in obs)
+    )
+    is_building_scene = (not is_explicit_non_building) and (
+        str(asset_kind or "").strip().lower() in ("building", "arch", "architecture", "environment")
+        or any(
+            str(o.get("vf_arch_role") or "").strip().lower() in (
+                "wall_shell", "plinth", "parapet_coping", "parapet_step", "floor_slab", "ceiling_slab",
+            )
+            or str(o.get("vf_detail_class") or "").strip().lower() == "arch_shell"
+            or bool(o.get("vf_door_frame"))
+            or bool(o.get("vf_window_role"))
+            or bool(o.get("vf_bay_door"))
+            for o in obs
+        )
+    )
+    if is_building_scene:
+        tier1_arch_obs = [
+            o for o in obs
+            if vf_integrity._is_tier1_hard_monolithic_object(o)[0]
+            or str(o.get("vf_detail_class") or "").strip().lower() == "arch_shell"
+            or bool(o.get("vf_quad_flow_required"))
+        ]
+        tier1_arch_set = set(tier1_arch_obs)
+        interior_prop_obs = [o for o in obs if o not in tier1_arch_set]
+    else:
+        tier1_arch_obs = obs
+        interior_prop_obs = []
+
     weld_viols = vf_integrity.audit_monolithic_welding(obs)
     for msg in weld_viols:
         flag("arch", f"monolithic-weld-audit: {msg}")
 
-    intra_clip_viols = vf_integrity.audit_intra_mesh_clipping(obs)
+    intra_clip_viols = vf_integrity.audit_intra_mesh_clipping(
+        obs, profile=profile, is_building_scene=is_building_scene
+    )
     for msg in intra_clip_viols:
         flag("arch", f"intra-mesh-clipping-audit: {msg}")
+    if hasattr(vf_integrity, "audit_assembly_mode_conflicts"):
+        for msg in vf_integrity.audit_assembly_mode_conflicts(obs, profile=profile):
+            warnings.append(f"assembly-mode-audit: {msg}")
 
-    elongated_viols = vf_integrity.audit_elongated_wrapped_faces(obs)
+    elongated_viols = vf_integrity.audit_elongated_wrapped_faces(tier1_arch_obs)
     for msg in elongated_viols:
         flag("arch", f"elongated-face-audit: {msg}")
+    if interior_prop_obs:
+        for msg in vf_integrity.audit_elongated_wrapped_faces(interior_prop_obs):
+            warnings.append(f"elongated-face-audit (interior prop): {msg}")
 
-    starburst_viols = vf_integrity.audit_flat_starburst_fans(obs)
+    starburst_viols = vf_integrity.audit_flat_starburst_fans(tier1_arch_obs)
     for msg in starburst_viols:
         flag("arch", f"starburst-fan-audit: {msg}")
+    if interior_prop_obs:
+        for msg in vf_integrity.audit_flat_starburst_fans(interior_prop_obs):
+            warnings.append(f"starburst-fan-audit (interior prop): {msg}")
 
     shell_rim_viols = vf_integrity.audit_shell_rim_alignment_and_solidify(obs)
     for msg in shell_rim_viols:
         flag("arch", f"shell-rim-alignment-audit: {msg}")
 
-    cyl_twist_viols = vf_integrity.audit_cylinder_twist_and_circularity(obs)
+    cyl_twist_viols = vf_integrity.audit_cylinder_twist_and_circularity(tier1_arch_obs)
     for msg in cyl_twist_viols:
         flag("arch", f"cylinder-twist-audit: {msg}")
+    if interior_prop_obs:
+        for msg in vf_integrity.audit_cylinder_twist_and_circularity(interior_prop_obs):
+            warnings.append(f"cylinder-twist-audit (interior prop): {msg}")
 
     mod_ignore = _modular_alt_ignore_pairs(obs) if include_hidden else None
     seam_gap_viols = vf_integrity.audit_assembly_seam_gaps(obs, ignore_pairs=mod_ignore)
@@ -927,9 +1214,12 @@ def run(objects=None, profile="game", eps=0.001, tol=0.002, no_modifiers=False, 
     for msg in light_leak_viols:
         flag("arch", f"seam-light-leak-audit: {msg}")
 
-    datum_planarity_viols = vf_integrity.audit_datum_planarity_and_coplanar_seams(obs)
+    datum_planarity_viols = vf_integrity.audit_datum_planarity_and_coplanar_seams(tier1_arch_obs)
     for msg in datum_planarity_viols:
         flag("arch", f"datum-planarity-audit: {msg}")
+    if interior_prop_obs:
+        for msg in vf_integrity.audit_datum_planarity_and_coplanar_seams(interior_prop_obs):
+            warnings.append(f"datum-planarity-audit (interior prop): {msg}")
 
     trim_viols = vf_integrity.audit_trim_and_opening_clearances(obs)
     for msg in trim_viols:
@@ -978,29 +1268,88 @@ def run(objects=None, profile="game", eps=0.001, tol=0.002, no_modifiers=False, 
     for msg in island_norm_uv_viols:
         flag("arch", f"island-normal-uv-audit: {msg}")
 
-    topo_hygiene_res = vf_integrity.audit_mesh_topology_hygiene(obs)
+    topo_hygiene_res = vf_integrity.audit_mesh_topology_hygiene(tier1_arch_obs)
     topo_hygiene_viols = list(topo_hygiene_res.get("errors") or [])
     for msg in topo_hygiene_viols:
         flag("arch", f"topology-hygiene-audit: {msg}")
     for msg in topo_hygiene_res.get("warnings") or []:
         warnings.append(f"topology-hygiene-audit: {msg}")
+    if interior_prop_obs:
+        topo_prop_res = vf_integrity.audit_mesh_topology_hygiene(interior_prop_obs)
+        for msg in (topo_prop_res.get("errors") or []) + (topo_prop_res.get("warnings") or []):
+            warnings.append(f"topology-hygiene-audit (interior prop): {msg}")
 
-    redundant_loop_res = vf_integrity.audit_redundant_coplanar_loops(obs)
+    redundant_loop_res = vf_integrity.audit_redundant_coplanar_loops(tier1_arch_obs)
     redundant_loop_viols = list(redundant_loop_res.get("errors") or [])
     for msg in redundant_loop_viols:
         flag("arch", f"redundant-loop-audit: {msg}")
     for msg in redundant_loop_res.get("warnings") or []:
         warnings.append(f"redundant-loop-audit: {msg}")
+    if interior_prop_obs:
+        rl_prop_res = vf_integrity.audit_redundant_coplanar_loops(interior_prop_obs)
+        for msg in (rl_prop_res.get("errors") or []) + (rl_prop_res.get("warnings") or []):
+            warnings.append(f"redundant-loop-audit (interior prop): {msg}")
 
-    corner_fillet_viols = vf_integrity.audit_corner_fillet_consistency(obs)
+    corner_fillet_viols = vf_integrity.audit_corner_fillet_consistency(tier1_arch_obs)
     for msg in corner_fillet_viols:
         flag("arch", f"corner-fillet-audit: {msg}")
+    if interior_prop_obs:
+        for msg in vf_integrity.audit_corner_fillet_consistency(interior_prop_obs):
+            warnings.append(f"corner-fillet-audit (interior prop): {msg}")
 
-    boss_overhang_viols = vf_integrity.audit_boss_host_containment(obs)
+    boss_overhang_viols = vf_integrity.audit_boss_host_containment(tier1_arch_obs)
+    if interior_prop_obs:
+        boss_overhang_viols = list(boss_overhang_viols) + list(
+            vf_integrity.audit_boss_host_containment(interior_prop_obs)
+        )
     for msg in boss_overhang_viols:
         flag("arch", f"boss-overhang-audit: {msg}")
 
-    control_clip_viols = vf_integrity.audit_control_housing_clipping_and_stray_islands(obs)
+    furniture_joint_viols = vf_integrity.audit_furniture_joint_overhangs(obs)
+    for msg in furniture_joint_viols:
+        flag("arch", f"furniture-joint-audit: {msg}")
+
+    floor_ring_seam_viols = vf_integrity.audit_concentric_floor_ring_seams(obs)
+    for msg in floor_ring_seam_viols:
+        flag("arch", f"floor-ring-seam-audit: {msg}")
+
+    beam_term_viols = vf_integrity.audit_floating_beam_ends(obs)
+    for msg in beam_term_viols:
+        flag("arch", f"beam-termination-audit: {msg}")
+
+    balustrade_joint_viols = vf_integrity.audit_balustrade_continuity_and_duplicate_posts(obs)
+    for msg in balustrade_joint_viols:
+        flag("arch", f"balustrade-joint-audit: {msg}")
+
+    plaque_sill_viols = vf_integrity.audit_cantilevered_plaques_and_sill_gaps(obs)
+    for msg in plaque_sill_viols:
+        flag("arch", f"plaque-and-sill-audit: {msg}")
+
+    micro_prop_viols = vf_integrity.audit_micro_prop_realism(obs)
+    for msg in micro_prop_viols:
+        flag("arch", f"micro-prop-craft-audit: {msg}")
+
+    shading_hygiene_viols = vf_integrity.audit_shading_modifier_hygiene(
+        obs, require_modifiers=(str(resolved_tier).lower() != "off")
+    )
+    for msg in shading_hygiene_viols:
+        flag("arch", f"shading-modifier-hygiene-audit: {msg}")
+
+    coplanar_hole_viols = vf_integrity.audit_coplanar_zfighting_and_holes(obs)
+    for msg in coplanar_hole_viols:
+        flag("arch", f"coplanar-zfighting-and-hole-audit: {msg}")
+
+    trim_align_viols = vf_integrity.audit_arch_trim_alignment(obs)
+    for msg in trim_align_viols:
+        flag("arch", f"arch-trim-alignment-audit: {msg}")
+
+    first_try_craft_viols = vf_integrity.audit_first_try_craft_realism(
+        obs, detail_tier=resolved_tier, asset_kind=asset_kind, asset_dir=asset_dir
+    )
+    for msg in first_try_craft_viols:
+        flag("arch", f"first-try-craft-realism-audit: {msg}")
+
+    control_clip_viols = vf_integrity.audit_control_housing_clipping_and_stray_islands(tier1_arch_obs)
     for msg in control_clip_viols:
         flag("arch", f"control-clipping-audit: {msg}")
 
@@ -1009,6 +1358,21 @@ def run(objects=None, profile="game", eps=0.001, tol=0.002, no_modifiers=False, 
     )
     for msg in weapon_rig_viols:
         flag("arch", f"weapon-rig-separation-audit: {msg}")
+
+    weapon_craft_res = vf_integrity.audit_weapon_craft_detail(
+        obs, asset_kind=asset_kind, subcategory=subcategory, detail_tier=resolved_tier
+    )
+    weapon_craft_viols = list(weapon_craft_res.get("errors") or [])
+    for msg in weapon_craft_viols:
+        flag("arch", f"weapon-craft-detail-audit: {msg}")
+    for msg in weapon_craft_res.get("warnings") or []:
+        warnings.append(f"weapon-craft-detail-audit: {msg}")
+
+    arch_voxel_viols = vf_integrity.audit_arch_anti_voxel(
+        obs, is_building_scene=is_building_scene, detail_tier=resolved_tier
+    )
+    for msg in arch_voxel_viols:
+        flag("arch", f"arch-anti-voxel-audit: {msg}")
 
     pairwise_clip_viols = vf_integrity.audit_pairwise_inter_object_clipping(
         obs, ignore_pairs=_pairwise_clip_ignore_pairs(obs)
@@ -1060,8 +1424,13 @@ def run(objects=None, profile="game", eps=0.001, tol=0.002, no_modifiers=False, 
             if dummy_col
             else None
         ) or None
+        eff_ugc_scale = (
+            next((str(o.get("vf_ugc_scale_mode")) for o in obs if o.get("vf_ugc_scale_mode")), None)
+            or (str(dummy_col.get("vf_ugc_dummy_scale")) if dummy_col and dummy_col.get("vf_ugc_dummy_scale") else None)
+            or "normal"
+        )
         ugc_audit_res = vf_ugc.audit_ugc_compliance_and_fit(
-            obs, ugc_type=eff_ugc_type, attachment_ob=None, dummy_obs=dummy_obs
+            obs, ugc_type=eff_ugc_type, attachment_ob=None, dummy_obs=dummy_obs, scale_mode=eff_ugc_scale
         )
         for msg in ugc_audit_res.get("errors") or []:
             flag("ugc", f"ugc-audit: {msg}")
@@ -1143,8 +1512,20 @@ def run(objects=None, profile="game", eps=0.001, tol=0.002, no_modifiers=False, 
         "redundant_coplanar_loops": redundant_loop_viols,
         "corner_fillet_consistency": corner_fillet_viols,
         "boss_host_containment": boss_overhang_viols,
+        "furniture_joint_overhangs": furniture_joint_viols,
+        "concentric_floor_ring_seams": floor_ring_seam_viols,
+        "floating_beam_ends": beam_term_viols,
+        "balustrade_continuity": balustrade_joint_viols,
+        "cantilevered_plaques_and_sills": plaque_sill_viols,
+        "micro_prop_realism": micro_prop_viols,
+        "shading_modifier_hygiene": shading_hygiene_viols,
+        "coplanar_zfighting_and_holes": coplanar_hole_viols,
+        "arch_trim_alignment": trim_align_viols,
+        "first_try_craft_realism": first_try_craft_viols,
         "control_housing_clipping": control_clip_viols,
         "weapon_rig_separation": weapon_rig_viols,
+        "weapon_craft_detail": weapon_craft_viols,
+        "arch_anti_voxel": arch_voxel_viols,
         "pairwise_clipping": pairwise_clip_viols,
         "mating_profile_continuity": mating_cont_viols,
         "seam_light_leaks": light_leak_viols,
@@ -1155,23 +1536,103 @@ def run(objects=None, profile="game", eps=0.001, tol=0.002, no_modifiers=False, 
     }
 
     # ---- ALWAYS run fast curved/planar Z-fighting check (prototype-dedup + AABB-filtered -> < 10s even at 1.2M tris!) ----
+    island_closed_map = {gid: bool(info.get("closed", True)) for gid, info in island_info.items()}
     zf_pairs, contact_pairs = _run_fast_zfighting_check(
-        obs, verts, tris, tri_meta, obj_aabb, obj_proto_key, eps=max(float(eps), 0.0010)
+        obs, verts, tris, tri_meta, obj_aabb, obj_proto_key,
+        eps=max(float(eps), 0.0010), profile=profile, island_closed=island_closed_map,
     )
 
-    def _describe(pairs):
+    _obj_zmaps_cache: dict[int, dict[int, str]] = {}
+
+    def _tri_zone_label(ti: int) -> tuple[int, str]:
+        oi = tri_meta[ti][0]
+        zid, rcode, mat_i = tri_zone_info[ti]
+        zmap = _obj_zmaps_cache.get(oi)
+        if zmap is None:
+            zmap = vf_integrity.parse_obj_zone_names(obs[oi]) if hasattr(vf_integrity, "parse_obj_zone_names") else {}
+            _obj_zmaps_cache[oi] = zmap
+        zname = (
+            vf_integrity.resolve_zone_label(obs[oi], zid, zmap, subpart_role_code=rcode, mat_index=mat_i)
+            if hasattr(vf_integrity, "resolve_zone_label")
+            else f"{obs[oi].name}:untagged"
+        )
+        return zid, zname
+
+    def _describe(pairs, *, emit_audit: str | None = None, severity: str = "error"):
+        if not pairs:
+            return []
         out = Counter()
+        per_where_zones = defaultdict(Counter)
+        per_where_zsums = defaultdict(lambda: defaultdict(lambda: Vector((0.0, 0.0, 0.0))))
+        per_where_zids = defaultdict(lambda: defaultdict(set))
         for i, j in pairs:
             oa, ob_ = obs[tri_meta[i][0]].name, obs[tri_meta[j][0]].name
-            out[f"{oa}<->{ob_}" if oa != ob_ else oa] += 1
-        return [{"where": k, "tri_pairs": v} for k, v in out.most_common(20)]
+            wkey = f"{oa}<->{ob_}" if oa != ob_ else oa
+            out[wkey] += 1
+            zi_id, zi_nm = _tri_zone_label(i)
+            zj_id, zj_nm = _tri_zone_label(j)
+            zpair = f"{zi_nm}<->{zj_nm}" if zi_nm <= zj_nm else f"{zj_nm}<->{zi_nm}"
+            if zi_nm == zj_nm:
+                zpair = zi_nm
+            per_where_zones[wkey][zpair] += 1
+            t1, t2 = tris[i], tris[j]
+            mid = (
+                verts[t1[0]] + verts[t1[1]] + verts[t1[2]]
+                + verts[t2[0]] + verts[t2[1]] + verts[t2[2]]
+            ) / 6.0
+            per_where_zsums[wkey][zpair] += mid
+            if zi_id > 0:
+                per_where_zids[wkey][zpair].add(zi_id)
+            if zj_id > 0:
+                per_where_zids[wkey][zpair].add(zj_id)
 
-    zf = _describe(zf_pairs)
+        rows = []
+        for k, v in out.most_common(20):
+            z_entries = []
+            for zp, zcnt in per_where_zones[k].most_common(5):
+                avg_pt = per_where_zsums[k][zp] / max(1, zcnt)
+                cen_mm = (
+                    vf_integrity.world_pt_to_mm(avg_pt)
+                    if hasattr(vf_integrity, "world_pt_to_mm")
+                    else [round(avg_pt.x * 1000.0, 2), round(avg_pt.y * 1000.0, 2), round(avg_pt.z * 1000.0, 2)]
+                )
+                z_entries.append({"pair": zp, "tri_pairs": int(zcnt), "centroid_mm": cen_mm})
+                if emit_audit and hasattr(vf_integrity, "emit_diagnostic"):
+                    vf_integrity.emit_diagnostic(
+                        audit=emit_audit,
+                        severity=severity,
+                        obj_name=k,
+                        zone=zp,
+                        zone_ids=sorted(per_where_zids[k][zp]),
+                        count=int(zcnt),
+                        centroid_mm=cen_mm,
+                        detail=f"{zcnt} overlapping tri pair(s)",
+                    )
+            rows.append({"where": k, "tri_pairs": v, "zones": z_entries})
+        return rows
+
+    zf = _describe(zf_pairs, emit_audit="zfighting", severity="error" if sev.get("zf") == "e" else "warning")
     for z in zf:
-        flag("zf", f"z-fighting: {z['where']} ({z['tri_pairs']} overlapping coplanar/cylindrical tri pairs)")
-    contact = _describe(contact_pairs)
+        z_sfx = ""
+        if z.get("zones"):
+            top_zp = z["zones"][0]
+            z_sfx = (
+                vf_integrity.format_zone_tag(top_zp["pair"], top_zp.get("centroid_mm"))
+                if hasattr(vf_integrity, "format_zone_tag")
+                else f" [zone={top_zp['pair']}]"
+            )
+        flag("zf", f"z-fighting: {z['where']} ({z['tri_pairs']} overlapping coplanar/cylindrical tri pairs)" + z_sfx)
+    contact = _describe(contact_pairs, emit_audit="back-to-back", severity="warning")
     for z in contact:
-        warnings.append(f"hidden back-to-back faces: {z['where']} ({z['tri_pairs']} pairs) - delete to save tris")
+        z_sfx = ""
+        if z.get("zones"):
+            top_zp = z["zones"][0]
+            z_sfx = (
+                vf_integrity.format_zone_tag(top_zp["pair"], top_zp.get("centroid_mm"))
+                if hasattr(vf_integrity, "format_zone_tag")
+                else f" [zone={top_zp['pair']}]"
+            )
+        warnings.append(f"hidden back-to-back faces: {z['where']} ({z['tri_pairs']} pairs) - delete to save tris" + z_sfx)
 
     if max_tris and max_tris > 0 and len(tris) > max_tris:
         warnings.append(f"{len(tris)} tris > max_tris {max_tris}: floating-island connectivity check skipped")
@@ -1180,6 +1641,7 @@ def run(objects=None, profile="game", eps=0.001, tol=0.002, no_modifiers=False, 
             skipped_zf=False, detail_tier=resolved_tier,
             detail_consistency=detail_summary, arch_audits=arch_audits,
             ugc_audit=ugc_audit_res, sibling_parity=sibling_rows, profile=profile,
+            budget_density=budget_density_res, diagnostics=diagnostics,
         )
 
     bvh = BVHTree.FromPolygons(verts, tris, epsilon=0.0)
@@ -1289,12 +1751,14 @@ def run(objects=None, profile="game", eps=0.001, tol=0.002, no_modifiers=False, 
         errors, warnings, per, min_z, tol, zf, floating, contact, enclosed,
         detail_tier=resolved_tier, detail_consistency=detail_summary, arch_audits=arch_audits,
         ugc_audit=ugc_audit_res, sibling_parity=sibling_rows, profile=profile,
+        budget_density=budget_density_res, diagnostics=diagnostics,
     )
 
 
 def _result(errors, warnings, per, min_z, tol, zf, floating, contact, enclosed=(), skipped_zf=False,
             detail_tier="standard", detail_consistency=None, arch_audits=None,
-            ugc_audit=None, sibling_parity=None, profile="game"):
+            ugc_audit=None, sibling_parity=None, profile="game", budget_density=None,
+            diagnostics=None):
     ground = None if min_z == math.inf else round(min_z, 4)
     if ground is not None and abs(ground) > max(tol, 1e-3) and profile != "roblox-ugc":
         warnings.append(f"asset lowest point z={ground} (not resting on ground plane z=0)")
@@ -1304,7 +1768,10 @@ def _result(errors, warnings, per, min_z, tol, zf, floating, contact, enclosed=(
            "arch_audits": arch_audits or {},
            "zfighting": zf, "floating": floating,
            "zfight_floating_skipped": bool(skipped_zf),
-           "back_to_back": contact, "enclosed": list(enclosed), "objects": per}
+           "back_to_back": contact, "enclosed": list(enclosed), "objects": per,
+           "diagnostics": list(diagnostics or ())}
+    if budget_density and budget_density.get("enabled"):
+        res["budget_density"] = budget_density
     if ugc_audit:
         res["ugc_audit"] = ugc_audit
     if sibling_parity is not None:

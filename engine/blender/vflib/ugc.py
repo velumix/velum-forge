@@ -22,11 +22,35 @@ UGC_STUDS_PER_METER = 1.0 / UGC_METERS_PER_STUD  # 3.5714285714285716
 
 UGC_MAX_TRIS = 4000
 UGC_RECOMMENDED_TRIS = (1200, 3800)
+UGC_WARN_NEAR_CEILING_TRIS = 3920  # 98% of 4,000 cap -> 82-96% (3,280-3,840 tris) gets 0 warnings!
 UGC_DEFAULT_TEX_RES = 1024
 UGC_MAX_TEX_RES = 2048
 UGC_MIN_THICKNESS_M = 0.0025  # 2.5 mm minimum physical rim/shell thickness (zero paper planes)
 UGC_MAX_PENETRATION_STUDS = 0.035  # ~9.8 mm max dummy contact tolerance before clipping error
 UGC_MAX_LEVITATION_STUDS = 0.080  # ~22.4 mm max seat-line gap above avatar surface
+
+# Velum Forge v3.0: Empirically calibrated frontal eye-band geometry in HatAttachment-relative studs
+# (`+X right, +Y forward, +Z up`; calibrated from Roblox R15 Classic `block.obj` Rig1 + `Rig1_diff.png`
+# and Rthro Normal head proportions so hats/visors never occlude avatar eyes on Iteration 1!).
+UGC_EYE_BAND_SPECS: dict[str, dict[str, float]] = {
+    "classic": {
+        "x_half_studs": 0.165,
+        "z_top_studs": -0.285,
+        "z_bot_studs": -0.435,
+        "front_y_studs": 0.600,
+        "forehead_safe_z_studs": -0.250,
+    },
+    "normal": {
+        "x_half_studs": 0.145,
+        "z_top_studs": -0.375,
+        "z_bot_studs": -0.475,
+        "front_y_studs": 0.430,
+        "forehead_safe_z_studs": -0.340,
+    },
+}
+UGC_EYE_OCCLUSION_WARN_FRAC = 0.15
+UGC_EYE_OCCLUSION_ERROR_FRAC = 0.35
+UGC_HAIR_EYE_OCCLUSION_WARN_FRAC = 0.60
 
 # Official Roblox Marketplace rigid-accessory specifications across all 8 subcategories.
 # Bounds are in Roblox studs: (Width X, Height Y, Depth Z).
@@ -346,6 +370,149 @@ def _dummy_dimensions_studs(scale: str = "classic") -> dict[str, Any]:
     }
 
 
+def interpolate_head_radius_m(envelope: dict[str, Any], z_m: float) -> float:
+    """Linearly interpolate the head's `max_r_m` at any HatAttachment-relative `z_m` (in meters)."""
+    rings = list(envelope.get("head_rings_m") or [])
+    if not rings:
+        return 0.145
+    rings_sorted = sorted(rings, key=lambda r: float(r["z_m"]), reverse=True)
+    zf = float(z_m)
+    if zf >= float(rings_sorted[0]["z_m"]):
+        return float(rings_sorted[0]["max_r_m"])
+    if zf <= float(rings_sorted[-1]["z_m"]):
+        return float(rings_sorted[-1]["max_r_m"])
+    for a, b in zip(rings_sorted, rings_sorted[1:]):
+        za, zb = float(a["z_m"]), float(b["z_m"])
+        if zb <= zf <= za and abs(za - zb) > 1e-8:
+            t = (za - zf) / (za - zb)
+            return float(a["max_r_m"]) * (1.0 - t) + float(b["max_r_m"]) * t
+    return float(rings_sorted[-1]["max_r_m"])
+
+
+def get_roblox_head_envelope(
+    scale_mode: str = "classic",
+    *,
+    rig_path: str | None = None,
+) -> dict[str, Any]:
+    """Return exact HatAttachment-relative (`(0,0,0)`) head contour & eye-band limits in 1:1 meters.
+
+    Pure-Python safe (zero `bpy` dependency). Gives UGC hat/hair/helmet builders exact first-try
+    inner sweatband radii and frontal visor/brim Z clearance so hats pass BOTH Classic `block.obj`
+    AND Rthro Normal fit + `audit_ugc_eye_sightlines` (`0%` eye occlusion) on Iteration 1!
+    """
+    sm = str(scale_mode or "classic").strip().lower()
+    if sm not in ("classic", "normal", "slender"):
+        sm = "classic"
+
+    if sm == "classic":
+        rings = [
+            {"z_m": 0.0000, "rx_m": 0.0894, "ry_m": 0.0894, "max_r_m": 0.0894},
+            {"z_m": -0.0067, "rx_m": 0.1194, "ry_m": 0.1194, "max_r_m": 0.1194},
+            {"z_m": -0.0244, "rx_m": 0.1458, "ry_m": 0.1458, "max_r_m": 0.1458},
+            {"z_m": -0.0518, "rx_m": 0.1636, "ry_m": 0.1636, "max_r_m": 0.1636},
+            {"z_m": -0.0850, "rx_m": 0.1680, "ry_m": 0.1680, "max_r_m": 0.1680},
+            {"z_m": -0.3360, "rx_m": 0.1680, "ry_m": 0.1680, "max_r_m": 0.1680},
+        ]
+        import os as _os
+
+        cand_path = rig_path or (
+            find_roblox_block_rig_path() if "find_roblox_block_rig_path" in globals() else None
+        )
+        if cand_path and _os.path.isfile(cand_path):
+            try:
+                raw_vs: list[tuple[float, float, float]] = []
+                head_vis: set[int] = set()
+                cur_g = ""
+                with open(cand_path, "r", encoding="utf-8", errors="ignore") as fh:
+                    for ln in fh:
+                        if ln.startswith("v "):
+                            p = ln.split()
+                            if len(p) >= 4:
+                                raw_vs.append((float(p[1]), float(p[2]), float(p[3])))
+                        elif ln.startswith(("g ", "o ")):
+                            cur_g = ln.split()[1].strip() if len(ln.split()) > 1 else ""
+                        elif ln.startswith("f ") and cur_g == "Rig1":
+                            for tok in ln.split()[1:]:
+                                vi = int(tok.split("/")[0]) - 1
+                                if 0 <= vi < len(raw_vs):
+                                    head_vis.add(vi)
+                if head_vis:
+                    h_pts = [raw_vs[i] for i in head_vis]
+                    cx = 0.5 * (min(p[0] for p in h_pts) + max(p[0] for p in h_pts))
+                    cz = 0.5 * (min(p[2] for p in h_pts) + max(p[2] for p in h_pts))
+                    top_y = max(p[1] for p in h_pts)
+                    rel_m = [
+                        (
+                            (p[0] - cx) * UGC_METERS_PER_STUD,
+                            -(p[2] - cz) * UGC_METERS_PER_STUD,
+                            (p[1] - top_y) * UGC_METERS_PER_STUD,
+                        )
+                        for p in h_pts
+                    ]
+                    z_buckets: dict[int, list[tuple[float, float, float]]] = {}
+                    for bx, by, bz in rel_m:
+                        if bz >= -0.35:
+                            z_buckets.setdefault(int(round(bz * 1000.0)), []).append((bx, by, bz))
+                    parsed_rings = []
+                    for _zk, pts_b in sorted(z_buckets.items(), key=lambda kv: -kv[0]):
+                        if len(pts_b) < 4:
+                            continue
+                        z_avg = sum(p[2] for p in pts_b) / float(len(pts_b))
+                        rx = max(abs(p[0]) for p in pts_b)
+                        ry = max(abs(p[1]) for p in pts_b)
+                        mr = max(math.hypot(p[0], p[1]) for p in pts_b)
+                        parsed_rings.append({
+                            "z_m": round(z_avg, 4),
+                            "rx_m": round(rx, 4),
+                            "ry_m": round(ry, 4),
+                            "max_r_m": round(mr, 4),
+                        })
+                    if len(parsed_rings) >= 3:
+                        rings = parsed_rings
+            except Exception:
+                pass
+    else:
+        rx_max = 0.1120 if sm == "normal" else 0.1060
+        ry_max = 0.1204 if sm == "normal" else 0.1140
+        rings = [
+            {"z_m": 0.0000, "rx_m": round(rx_max * 0.55, 4), "ry_m": round(ry_max * 0.55, 4), "max_r_m": round(ry_max * 0.55, 4)},
+            {"z_m": -0.0150, "rx_m": round(rx_max * 0.80, 4), "ry_m": round(ry_max * 0.80, 4), "max_r_m": round(ry_max * 0.80, 4)},
+            {"z_m": -0.0450, "rx_m": round(rx_max * 0.96, 4), "ry_m": round(ry_max * 0.96, 4), "max_r_m": round(ry_max * 0.96, 4)},
+            {"z_m": -0.1000, "rx_m": rx_max, "ry_m": ry_max, "max_r_m": ry_max},
+            {"z_m": -0.2576, "rx_m": round(rx_max * 0.72, 4), "ry_m": round(ry_max * 0.72, 4), "max_r_m": round(ry_max * 0.72, 4)},
+        ]
+
+    eye_bands_m: dict[str, dict[str, float]] = {}
+    for k_eye, eb in UGC_EYE_BAND_SPECS.items():
+        eye_bands_m[k_eye] = {
+            "x_half_m": round(float(eb["x_half_studs"]) * UGC_METERS_PER_STUD, 4),
+            "z_top_m": round(float(eb["z_top_studs"]) * UGC_METERS_PER_STUD, 4),
+            "z_bot_m": round(float(eb["z_bot_studs"]) * UGC_METERS_PER_STUD, 4),
+            "front_y_m": round(float(eb["front_y_studs"]) * UGC_METERS_PER_STUD, 4),
+            "forehead_safe_z_m": round(float(eb["forehead_safe_z_studs"]) * UGC_METERS_PER_STUD, 4),
+        }
+
+    strictest_eye_top_z = max(eb["z_top_m"] for eb in eye_bands_m.values())
+    active_eye_key = "classic" if sm == "classic" else "normal"
+    z_rim_rec = -0.0030 if sm == "classic" else -0.0150
+    r_at_rim = interpolate_head_radius_m({"head_rings_m": rings}, z_rim_rec)
+    lim_lo, lim_hi = resolve_ugc_bounds_blender_studs("hat", scale_mode=sm)
+    return {
+        "scale_mode": sm,
+        "studs_per_meter": UGC_STUDS_PER_METER,
+        "head_rings_m": rings,
+        "eye_band_m": eye_bands_m[active_eye_key],
+        "eye_bands_all_m": eye_bands_m,
+        "recommended_hat_fit_m": {
+            "z_rim_recommended_m": z_rim_rec,
+            "min_inner_rx_m": round(r_at_rim + 0.012, 4),
+            "min_inner_ry_m": round(r_at_rim + 0.014, 4),
+            "visor_tip_min_z_m": round(strictest_eye_top_z + 0.0020, 4),
+            "max_bounds_studs": [round(lim_hi[i] - lim_lo[i], 3) for i in range(3)],
+        },
+    }
+
+
 # ---------------------------------------------------------------------------
 # Lazy Blender helpers & reference dummy / fit cage spawners
 # ---------------------------------------------------------------------------
@@ -572,6 +739,196 @@ def spawn_r15_reference_dummy(
         "head": head_ob,
         "torso": torso_ob,
         "attachments": att_obs,
+        "attachments_m": atts_world_m,
+    }
+
+
+DEFAULT_ROBLOX_BLOCK_RIG_PATH = r"D:\Blender\Resources\Roblox Files\block\block.obj"
+
+
+def spawn_roblox_block_rig(
+    rig_path: str | None = None,
+    collection_name: str = "VF_UGC_Dummy_ref",
+    *,
+    mount_attachment_name: str = "HatAttachment",
+    mount_attachment_loc=(0.0, 0.0, 0.0),
+) -> dict[str, Any]:
+    """Load the user's real Roblox R15 Block Rig (`block.obj`) in `1:1 m` meters (`+X right, +Y fwd, +Z up`).
+
+    Falls back gracefully to procedural `spawn_r15_reference_dummy(scale='classic', ...)` if `rig_path`
+    is absent. All rig meshes are tagged `vf_no_export=True` and `vf_ignore_qa=True`, with `Rig1` tagged
+    `vf_ugc_dummy_part='head'` so UGC fit/clip audits measure exact BVH clearance against the real head!
+    """
+    import os as _os
+
+    bpy, bmesh, Vector, _, _ = _blender_mods()
+    from . import core
+
+    path = rig_path or DEFAULT_ROBLOX_BLOCK_RIG_PATH
+    if not path or not _os.path.isfile(path):
+        core.log(f"Roblox Block rig not found at {path!r}; falling back to procedural classic dummy")
+        return spawn_r15_reference_dummy(
+            scale="classic",
+            collection_name=collection_name,
+            mount_attachment_name=mount_attachment_name,
+            mount_attachment_loc=mount_attachment_loc,
+        )
+
+    # Parse OBJ groups (`g Rig1..Rig15`) directly so every limb stays cleanly separated even without `o` tags.
+    raw_vs: list[tuple[float, float, float]] = []
+    raw_vts: list[tuple[float, float]] = []
+    groups: dict[str, list[list[tuple[int, int | None]]]] = {}
+    cur_g = "Rig1"
+    with open(path, "r", encoding="utf-8", errors="ignore") as fh:
+        for line in fh:
+            if line.startswith("g "):
+                cur_g = line[2:].strip() or "RigPart"
+                groups.setdefault(cur_g, [])
+            elif line.startswith("v "):
+                parts = line.split()
+                if len(parts) >= 4:
+                    raw_vs.append((float(parts[1]), float(parts[2]), float(parts[3])))
+            elif line.startswith("vt "):
+                parts = line.split()
+                if len(parts) >= 3:
+                    raw_vts.append((float(parts[1]), float(parts[2])))
+            elif line.startswith("f "):
+                fc: list[tuple[int, int | None]] = []
+                for tok in line.split()[1:]:
+                    sub = tok.split("/")
+                    vi = int(sub[0]) - 1
+                    ti = (int(sub[1]) - 1) if len(sub) > 1 and sub[1] else None
+                    fc.append((vi, ti))
+                if len(fc) >= 3:
+                    groups.setdefault(cur_g, []).append(fc)
+
+    # Locate head (`Rig1`, or highest-X group) to anchor exact HatAttachment at top-of-head.
+    head_name = "Rig1" if "Rig1" in groups and groups["Rig1"] else max(
+        groups.keys(),
+        key=lambda g: max((raw_vs[vi][0] for fc in groups[g] for vi, _ in fc), default=-1e9),
+    )
+    h_pts = [raw_vs[vi] for fc in groups[head_name] for vi, _ in fc]
+    h_x_max = max(p[0] for p in h_pts)
+    h_y_ctr = 0.5 * (min(p[1] for p in h_pts) + max(p[1] for p in h_pts))
+    h_z_ctr = 0.5 * (min(p[2] for p in h_pts) + max(p[2] for p in h_pts))
+
+    # Exact right-handed transform (det = +1): raw (+X up, +Y fwd, +Z side) -> Blender (+X=-Z, +Y=Y, +Z=X) * 0.28 m/stud
+    mount_v = Vector(mount_attachment_loc)
+
+    def _to_bl(p: tuple[float, float, float]) -> Vector:
+        return Vector((
+            -(p[2] - h_z_ctr) * UGC_METERS_PER_STUD,
+            (p[1] - h_y_ctr) * UGC_METERS_PER_STUD,
+            (p[0] - h_x_max) * UGC_METERS_PER_STUD,
+        )) + mount_v
+
+    col = core.fresh_collection(collection_name)
+    col["vf_no_export"] = True
+    col["vf_ugc_dummy"] = True
+    col["vf_ugc_dummy_scale"] = "classic"
+    col["vf_ugc_dummy_source"] = path
+
+    # Load Rig1_diff.png if present alongside block.obj, otherwise clean light-grey mannequin material.
+    diff_png = _os.path.join(_os.path.dirname(path), "Rig1_diff.png")
+    mat = bpy.data.materials.get("VF_Roblox_Block_Rig")
+    if mat is None:
+        mat = bpy.data.materials.new("VF_Roblox_Block_Rig")
+        mat.use_nodes = True
+        nt = mat.node_tree
+        bsdf = next((n for n in nt.nodes if n.type == "BSDF_PRINCIPLED"), None)
+        if bsdf is not None:
+            bsdf.inputs["Base Color"].default_value = (0.72, 0.74, 0.78, 1.0)
+            bsdf.inputs["Roughness"].default_value = 0.62
+            if _os.path.isfile(diff_png):
+                try:
+                    img = bpy.data.images.load(diff_png, check_existing=True)
+                    tn = nt.nodes.new("ShaderNodeTexImage")
+                    tn.image = img
+                    nt.links.new(tn.outputs["Color"], bsdf.inputs["Base Color"])
+                except Exception:
+                    pass
+
+    created = []
+    head_ob = None
+    torso_ob = None
+    for gname, fcs in groups.items():
+        if not fcs:
+            continue
+        bm = bmesh.new()
+        uv_l = bm.loops.layers.uv.new("UVMap")
+        v_map: dict[int, Any] = {}
+        for fc in fcs:
+            bvs = []
+            for vi, _ in fc:
+                bv = v_map.get(vi)
+                if bv is None:
+                    bv = bm.verts.new(_to_bl(raw_vs[vi]))
+                    v_map[vi] = bv
+                bvs.append(bv)
+            try:
+                f = bm.faces.new(bvs)
+                f.smooth = (gname == head_name)
+                for lp, (_, ti) in zip(f.loops, fc):
+                    if ti is not None and 0 <= ti < len(raw_vts):
+                        lp[uv_l].uv = raw_vts[ti]
+            except ValueError:
+                pass
+        bmesh.ops.remove_doubles(bm, verts=bm.verts[:], dist=1e-5)
+        bmesh.ops.recalc_face_normals(bm, faces=bm.faces[:])
+        # Guarantee strictly outward normals on every Roblox rig part (incl. open UV-split sub-islands inside Rig1!)
+        # so BVH signed-dot clearance checks NEVER report false penetration from an inverted face normal.
+        from . import quadflow as _qf
+        _qf.ensure_all_islands_outward(bm)
+        if bm.verts:
+            pts_c = [v.co for v in bm.verts]
+            part_ctr = Vector((
+                0.5 * (min(p.x for p in pts_c) + max(p.x for p in pts_c)),
+                0.5 * (min(p.y for p in pts_c) + max(p.y for p in pts_c)),
+                0.5 * (min(p.z for p in pts_c) + max(p.z for p in pts_c)),
+            ))
+            bm.normal_update()
+            for f in bm.faces:
+                if any(e.is_boundary for e in f.edges) or float((f.calc_center_median() - part_ctr).dot(f.normal)) < -1e-4:
+                    if float((f.calc_center_median() - part_ctr).dot(f.normal)) < 0.0:
+                        f.normal_flip()
+        me = bpy.data.meshes.new(f"UGC_Dummy_classic_{gname}")
+        bm.to_mesh(me)
+        bm.free()
+        me.materials.append(mat)
+        me.update()
+        ob = bpy.data.objects.new(f"UGC_Dummy_classic_{gname}", me)
+        col.objects.link(ob)
+        ob["vf_no_export"] = True
+        ob["vf_ignore_qa"] = True
+        ob["vf_ugc_dummy_scale"] = "classic"
+        if gname == head_name:
+            ob["vf_ugc_dummy_part"] = "head"
+            head_ob = ob
+        elif gname == "Rig7":
+            ob["vf_ugc_dummy_part"] = "torso"
+            torso_ob = ob
+        else:
+            ob["vf_ugc_dummy_part"] = "body"
+        ob.hide_render = True
+        created.append(ob)
+
+    atts_world_m = {
+        mount_attachment_name: [round(mount_v.x, 6), round(mount_v.y, 6), round(mount_v.z, 6)],
+    }
+    a_ob = core.empty(f"Dummy_classic_{mount_attachment_name}", col, location=mount_v, size=0.04, display="PLAIN_AXES")
+    a_ob["vf_no_export"] = True
+    a_ob["vf_ignore_qa"] = True
+    a_ob["vf_ugc_dummy_attachment"] = mount_attachment_name
+    for ob in created:
+        ob["vf_ugc_dummy_attachments_json"] = json.dumps(atts_world_m)
+
+    return {
+        "collection": col,
+        "scale": "classic",
+        "objects": created,
+        "head": head_ob,
+        "torso": torso_ob,
+        "attachments": {mount_attachment_name: a_ob},
         "attachments_m": atts_world_m,
     }
 
@@ -985,8 +1342,11 @@ def add_curved_strap_and_buckle(
     buckle_thickness: float = 0.0045,
     add_keeper: bool = True,
     mat_idx: int = 0,
+    band_bvh=None,
+    target_ob=None,
 ) -> list:
-    """Build a watertight curved rectangular strap with optional beveled buckle frame and keeper loop."""
+    """Build a watertight curved rectangular strap with optional cleanly seated buckle frame and
+    beveled genus-1 wrap-around keeper loop (`vf_assembly_mode='hybrid'`, zero air-gap hacks)."""
     _, _, Vector, _, _ = _blender_mods()
     from . import quadflow
 
@@ -1000,6 +1360,7 @@ def add_curved_strap_and_buckle(
     w_strap = max(float(width), 0.004)
     frames = quadflow.compute_rmf_frames(pvecs, closed=closed, up_hint=up_hint)
     uv_lay = _uv_layer(bm)
+    role_lay = bm.faces.layers.int.get("vf_subpart_role") or bm.faces.layers.int.new("vf_subpart_role")
 
     # Slightly chamfered 8-vertex strap cross section (smooth beveled edges, pure quads)
     hw = 0.5 * w_strap
@@ -1064,13 +1425,15 @@ def add_curved_strap_and_buckle(
                 created.append(cf)
             _apply_planar_xy_uv_faces(bm, end_faces, u_range=(0.05, 0.25), v_range=(0.05, 0.25))
 
+    for sf in created:
+        if sf.is_valid:
+            sf[role_lay] = 3  # tucked_trim
+
     if add_buckle and n_pts >= 2:
         idx = min(n_pts - 1, max(0, int(round(float(buckle_t) * (n_pts - 1)))))
         pt, tan, nrm, binrm, _ = frames[idx]
         bt = max(float(buckle_thickness), UGC_MIN_THICKNESS_M)
         bar_w = max(0.003, 0.14 * (float(buckle_width) if buckle_width is not None else (w_strap + 0.008)))
-        # Inner buckle edges sit cleanly atop strap shoulders (`bw_inner = w_strap - 0.001`) so ALL inner
-        # bottom buckle verts rest within `0.15 mm <= 0.25 mm` of strap surface with ZERO overlap!
         bw = float(buckle_width) if buckle_width is not None else (w_strap + bar_w - 0.001)
         bl = max(float(buckle_length), 0.008)
 
@@ -1082,7 +1445,7 @@ def add_curved_strap_and_buckle(
             pt - tan * half_l - binrm * half_w,
             pt - tan * half_l + binrm * half_w,
         ]
-        # Measure exact max strap vertex projection along +nrm in the buckle footprint
+        # Clean shallow seated tuck into strap top face (0.35-0.45 mm <= 0.35 * t_strap -> 0 air gap, 0 poke-through!)
         all_strap_vs = [v.co for rg in rings for v in rg]
         max_n_strap = 0.5 * t_strap
         for co_s in all_strap_vs:
@@ -1091,21 +1454,23 @@ def add_curved_strap_and_buckle(
                 dn = float(d_s.dot(nrm))
                 if dn > max_n_strap:
                     max_n_strap = dn
-        raise_off = nrm * (max_n_strap + 0.5 * bt + 0.00014)
+        tuck_buckle = min(0.00045, 0.25 * t_strap)
+        raise_off = nrm * (max_n_strap + 0.5 * bt - tuck_buckle)
         loop_pts = [p + raise_off for p in loop_pts]
+        pre_len = len(created)
         _add_closed_rect_frame(bm, loop_pts, nrm, bar_w, bt, mat_idx=mat_idx, uv_lay=uv_lay, created=created)
+        for bf in created[pre_len:]:
+            bf[role_lay] = 1  # fastened_hardware
 
         if add_keeper:
+            # v2.7: build watertight beveled genus-1 wrap-around keeper loop (superseding the legacy 6-point loop)
             k_idx = min(n_pts - 1, idx + max(1, n_pts // 10))
             k_pt, k_tan, k_nrm, k_binrm, _ = frames[k_idx]
-            k_bar_w = 0.0030
-            k_bar_t = 0.0024
-            # Measure exact local strap cross-section extents inside the keeper band so inner walls clear by 0.16 mm!
             b_lo, b_hi = -0.5 * w_strap, 0.5 * w_strap
             n_lo, n_hi = -0.5 * t_strap, 0.5 * t_strap
             for co_s in all_strap_vs:
                 d_s = co_s - k_pt
-                if abs(float(d_s.dot(k_tan))) <= k_bar_t + 0.004:
+                if abs(float(d_s.dot(k_tan))) <= 0.008:
                     db = float(d_s.dot(k_binrm))
                     dn = float(d_s.dot(k_nrm))
                     if db < b_lo:
@@ -1116,23 +1481,28 @@ def add_curved_strap_and_buckle(
                         n_lo = dn
                     if dn > n_hi:
                         n_hi = dn
-            clr = 0.00016
-            b_ctr = 0.5 * (b_lo + b_hi)
-            n_ctr = 0.5 * (n_lo + n_hi)
-            kw_half = 0.5 * (b_hi - b_lo) + clr + 0.5 * k_bar_w
-            kt_half = 0.5 * (n_hi - n_lo) + clr + 0.5 * k_bar_w
-            k_c = k_pt + k_binrm * b_ctr + k_nrm * n_ctr
-            # 6-point loop (4 corners + top/bottom flat midpoints) ensures inner midpoints sit exact 0.16 mm
-            # from the strap's flat top/bottom faces (not only at the strap's chamfered corners -> <= 0.25 mm!)
-            k_loop = [
-                k_c + k_binrm * kw_half + k_nrm * kt_half,
-                k_c + k_nrm * kt_half,
-                k_c - k_binrm * kw_half + k_nrm * kt_half,
-                k_c - k_binrm * kw_half - k_nrm * kt_half,
-                k_c - k_nrm * kt_half,
-                k_c + k_binrm * kw_half - k_nrm * kt_half,
-            ]
-            _add_closed_rect_frame(bm, k_loop, k_tan, k_bar_w, k_bar_t, mat_idx=mat_idx, uv_lay=uv_lay, created=created)
+            k_c = k_pt + k_binrm * (0.5 * (b_lo + b_hi)) + k_nrm * (0.5 * (n_lo + n_hi))
+            keeper_res = quadflow.add_wrap_around_keeper_bmesh(
+                bm,
+                center=k_c,
+                tangent=k_tan,
+                normal=k_nrm,
+                binormal=k_binrm,
+                strap_width=max(w_strap, b_hi - b_lo),
+                strap_thickness=max(t_strap, n_hi - n_lo),
+                band_bvh=band_bvh,
+                wall_thick=0.0020,
+                axial_len=0.0065,
+                bevel=0.00055,
+                corner_segs=3,
+                strap_clearance=0.00020,
+                mat_idx=mat_idx,
+                uv_lay=uv_lay,
+            )
+            created.extend(keeper_res["faces"])
+
+    if target_ob is not None:
+        target_ob["vf_assembly_mode"] = "hybrid"
 
     quadflow.ensure_all_islands_outward(bm)
     return created
@@ -1153,6 +1523,18 @@ def _add_closed_rect_frame(bm, corners, up_vec, bar_w, bar_t, *, mat_idx=0, uv_l
     v_ax = up_n.cross(u_ax).normalized()
     hw = 0.5 * float(bar_w)
     ht = 0.5 * float(bar_t)
+    ch = min(0.22 * hw, 0.22 * ht)
+    sec = [
+        (-1.0 + ch / max(hw, 1e-6), -ht),
+        (+1.0 - ch / max(hw, 1e-6), -ht),
+        (+1.0, -ht + ch),
+        (+1.0, +ht - ch),
+        (+1.0 - ch / max(hw, 1e-6), +ht),
+        (-1.0 + ch / max(hw, 1e-6), +ht),
+        (-1.0, +ht - ch),
+        (-1.0, -ht + ch),
+    ]
+    n_sec = len(sec)
     u_max = max((abs(float((p - c_center).dot(u_ax))) for p in corners), default=1.0)
     v_max = max((abs(float((p - c_center).dot(v_ax))) for p in corners), default=1.0)
     rings = []
@@ -1163,16 +1545,11 @@ def _add_closed_rect_frame(bm, corners, up_vec, bar_w, bar_t, *, mat_idx=0, uv_l
         su = (1.0 if du >= 0.0 else -1.0) if abs(du) > 0.25 * u_max else 0.0
         sv = (1.0 if dv >= 0.0 else -1.0) if abs(dv) > 0.25 * v_max else 0.0
         miter = u_ax * (su * hw) + v_ax * (sv * hw)
-        rings.append([
-            bm.verts.new(p - miter - up_n * ht),
-            bm.verts.new(p + miter - up_n * ht),
-            bm.verts.new(p + miter + up_n * ht),
-            bm.verts.new(p - miter + up_n * ht),
-        ])
+        rings.append([bm.verts.new(p + miter * mr + up_n * dz) for mr, dz in sec])
     for i in range(n_c):
         inext = (i + 1) % n_c
-        for k in range(4):
-            kn = (k + 1) % 4
+        for k in range(n_sec):
+            kn = (k + 1) % n_sec
             f = bm.faces.new([rings[i][k], rings[i][kn], rings[inext][kn], rings[inext][k]])
             f.material_index = mat_idx
             for lp, uv in zip(f.loops, ((0.05, 0.05), (0.35, 0.05), (0.35, 0.35), (0.05, 0.35))):
@@ -1283,6 +1660,250 @@ def add_layered_hair_strand_ribbon(
 # ---------------------------------------------------------------------------
 # UGC Compliance & R15/Rthro Fit-Cage Audit
 # ---------------------------------------------------------------------------
+
+def classify_ugc_eye_sightline(
+    blocked_frac_classic: float,
+    blocked_frac_normal: float,
+    *,
+    ugc_type: str = "hat",
+    primary_scale_mode: str = "classic",
+    allow_eye_occlusion: bool = False,
+    warn_frac: float = UGC_EYE_OCCLUSION_WARN_FRAC,
+    error_frac: float = UGC_EYE_OCCLUSION_ERROR_FRAC,
+    hair_warn_frac: float = UGC_HAIR_EYE_OCCLUSION_WARN_FRAC,
+    source_by_scale: dict[str, str] | None = None,
+    required_lift_mm_by_scale: dict[str, float] | None = None,
+    max_raise_before_levitation_mm: float | None = None,
+) -> dict[str, Any]:
+    """Pure-Python classifier turning frontal eye-band ray occlusion fractions into actionable QA errors/warnings.
+
+    False-positive guardrails:
+      - Non-headwear subcategories (`face`, `neck`, `shoulder`, `front`, `back`, `waist`) are exempt.
+      - Explicit opt-out (`allow_eye_occlusion=True`, e.g. full-face helmets/ski-masks) skips errors/warnings.
+      - `hair` permits bangs/fringes and emits a warning only when `blocked_frac >= 0.60`.
+      - `hat`: primary `scale_mode` `>= error_frac (35%)` -> HARD ERROR (`>= warn_frac (15%)` -> WARNING);
+        cross-checked secondary mannequin `>= error_frac` -> WARNING (catches Rthro-tuned hats blocking
+        Classic `block.obj` eyes without breaking single-scale legacy fixtures).
+    """
+    utype = str(ugc_type or "hat").strip().lower()
+    pmode = "classic" if str(primary_scale_mode or "classic").strip().lower() == "classic" else "normal"
+    smode = "normal" if pmode == "classic" else "classic"
+    fracs = {
+        "classic": max(0.0, min(1.0, float(blocked_frac_classic))),
+        "normal": max(0.0, min(1.0, float(blocked_frac_normal))),
+    }
+    sources = dict(source_by_scale or {})
+    lifts = dict(required_lift_mm_by_scale or {})
+
+    errors: list[str] = []
+    warnings: list[str] = []
+
+    if allow_eye_occlusion or utype not in ("hat", "hair"):
+        return {
+            "enabled": False,
+            "exempt_reason": "allow_eye_occlusion" if allow_eye_occlusion else f"ugc_type={utype}",
+            "ugc_type": utype,
+            "primary_scale_mode": pmode,
+            "blocked_frac_classic": round(fracs["classic"], 4),
+            "blocked_frac_normal": round(fracs["normal"], 4),
+            "errors": errors,
+            "warnings": warnings,
+        }
+
+    def _hint(sc_k: str) -> str:
+        src = sources.get(sc_k, "frontal_rim")
+        req_mm = float(lifts.get(sc_k, 0.0))
+        parts = [f"source={src}"]
+        if req_mm > 0.1:
+            parts.append(f"required_lift={req_mm:.1f}mm")
+        if max_raise_before_levitation_mm is not None:
+            parts.append(f"max_raise_before_levitation={float(max_raise_before_levitation_mm):.1f}mm")
+            if req_mm > float(max_raise_before_levitation_mm) + 0.5:
+                parts.append("advice=shallow_visor_drop_or_raise_brow_cutout_to_avoid_levitation")
+            elif req_mm > 0.1:
+                parts.append("advice=raise_hat_attachment_seat_safely_within_levitation_margin")
+        return ", ".join(parts)
+
+    if utype == "hair":
+        if fracs[pmode] >= float(hair_warn_frac):
+            warnings.append(
+                f"UGC hair eye-band occlusion on {pmode} head: {fracs[pmode] * 100.0:.1f}% >= "
+                f"{float(hair_warn_frac) * 100.0:.0f}% ({_hint(pmode)})"
+            )
+    else:
+        p_frac = fracs[pmode]
+        s_frac = fracs[smode]
+        if p_frac >= float(error_frac):
+            errors.append(
+                f"UGC eye-band sightline BLOCKED on {pmode} head: {p_frac * 100.0:.1f}% >= "
+                f"{float(error_frac) * 100.0:.0f}% ({_hint(pmode)}) — set ob['vf_allow_eye_occlusion']=True "
+                f"ONLY for intentional full-face helmets/visors"
+            )
+        elif p_frac >= float(warn_frac):
+            warnings.append(
+                f"UGC eye-band sightline partially occluded on {pmode} head: {p_frac * 100.0:.1f}% >= "
+                f"{float(warn_frac) * 100.0:.0f}% ({_hint(pmode)})"
+            )
+        if s_frac >= float(error_frac):
+            warnings.append(
+                f"UGC cross-rig eye-band sightline occluded on secondary {smode} head: {s_frac * 100.0:.1f}% >= "
+                f"{float(error_frac) * 100.0:.0f}% ({_hint(smode)})"
+            )
+
+    return {
+        "enabled": True,
+        "exempt_reason": "",
+        "ugc_type": utype,
+        "primary_scale_mode": pmode,
+        "blocked_frac_classic": round(fracs["classic"], 4),
+        "blocked_frac_normal": round(fracs["normal"], 4),
+        "source_by_scale": sources,
+        "required_lift_mm_by_scale": {k: round(float(v), 2) for k, v in lifts.items()},
+        "max_raise_before_levitation_mm": (
+            round(float(max_raise_before_levitation_mm), 2)
+            if max_raise_before_levitation_mm is not None
+            else None
+        ),
+        "errors": errors,
+        "warnings": warnings,
+    }
+
+
+def audit_ugc_eye_sightlines(
+    acc_bvh: Any,
+    att_mw: Any,
+    *,
+    ugc_type: str = "hat",
+    scale_mode: str = "normal",
+    dummy_head_bounds_by_scale: dict[str, dict[str, float]] | None = None,
+    allow_eye_occlusion: bool = False,
+    grid_nx: int = 9,
+    grid_nz: int = 7,
+    max_ray_dist_m: float = 0.60,
+    min_seat_gap_studs: float = 0.0,
+) -> dict[str, Any]:
+    """Cast a `grid_nx x grid_nz` frontal `+Y` sightline ray grid across Classic R15 & Rthro Normal eye bands.
+
+    Reuses `acc_bvh` directly (<2 ms), checks BOTH horizontal (`0 deg`) and slight downward glance (`-6 deg`)
+    rays, distinguishes `"band_brow"` vs `"visor_overhang"` occlusion, and reports exact `required_lift_mm`
+    alongside `max_raise_before_levitation_mm` so Iter-1 fixes never trade eye clipping for hat levitation.
+    """
+    _, _, Vector, _, _ = _blender_mods()
+    utype = str(ugc_type or "hat").strip().lower()
+    max_raise_mm = max(0.0, (UGC_MAX_LEVITATION_STUDS - max(0.0, float(min_seat_gap_studs))) * UGC_METERS_PER_STUD * 1000.0)
+
+    if allow_eye_occlusion or utype not in ("hat", "hair") or acc_bvh is None:
+        return classify_ugc_eye_sightline(
+            0.0,
+            0.0,
+            ugc_type=utype,
+            primary_scale_mode=scale_mode,
+            allow_eye_occlusion=allow_eye_occlusion,
+            max_raise_before_levitation_mm=max_raise_mm,
+        )
+
+    att_rot = att_mw.to_3x3()
+    att_inv = att_mw.inverted()
+    dir_0_local = Vector((0.0, 1.0, 0.0))
+    ang_g = math.radians(-6.0)
+    dir_g_local = Vector((0.0, math.cos(ang_g), math.sin(ang_g))).normalized()
+    ray_dirs_world = (
+        (att_rot @ dir_0_local).normalized(),
+        (att_rot @ dir_g_local).normalized(),
+    )
+    nx = max(3, int(grid_nx))
+    nz = max(3, int(grid_nz))
+    ray_len = max(0.15, float(max_ray_dist_m))
+    overrides = dummy_head_bounds_by_scale or {}
+
+    blocked_by_scale: dict[str, float] = {}
+    source_by_scale: dict[str, str] = {}
+    lift_mm_by_scale: dict[str, float] = {}
+    per_scale_detail: dict[str, dict[str, Any]] = {}
+
+    for sc_key in ("classic", "normal"):
+        cfg = dict(UGC_EYE_BAND_SPECS[sc_key])
+        if sc_key in overrides and isinstance(overrides[sc_key], dict):
+            cfg.update(overrides[sc_key])
+
+        xh_m = float(cfg["x_half_studs"]) * UGC_METERS_PER_STUD
+        z_top_m = float(cfg["z_top_studs"]) * UGC_METERS_PER_STUD
+        z_bot_m = float(cfg["z_bot_studs"]) * UGC_METERS_PER_STUD
+        front_y_m = float(cfg["front_y_studs"]) * UGC_METERS_PER_STUD
+        # Start rays slightly behind front face (inside upper head) so a brow sitting flush on forehead is caught!
+        y_start_m = max(0.02, front_y_m - 0.035)
+        brow_cut_y_m = front_y_m + 0.015
+
+        total_pts = nx * nz
+        blocked_pts = 0
+        brow_hits = 0
+        visor_hits = 0
+        lowest_hit_z_m: float | None = None
+
+        for ix in range(nx):
+            tx = -1.0 + 2.0 * (ix / float(nx - 1))
+            lx = tx * xh_m
+            for iz in range(nz):
+                tz = iz / float(nz - 1)
+                lz = z_bot_m + tz * (z_top_m - z_bot_m)
+                orig_w = att_mw @ Vector((lx, y_start_m, lz))
+                pt_hit = False
+                for rd_w in ray_dirs_world:
+                    loc_h, _nh, _ih, d_h = acc_bvh.ray_cast(orig_w, rd_w, ray_len)
+                    if loc_h is not None and d_h is not None:
+                        # Convert hit back to attachment space to classify brow vs visor overhang
+                        loc_att = att_inv @ loc_h
+                        if loc_att.y >= y_start_m + 1e-4:
+                            pt_hit = True
+                            if loc_att.y <= brow_cut_y_m:
+                                brow_hits += 1
+                            else:
+                                visor_hits += 1
+                            if lowest_hit_z_m is None or float(loc_att.z) < lowest_hit_z_m:
+                                lowest_hit_z_m = float(loc_att.z)
+                            break
+                if pt_hit:
+                    blocked_pts += 1
+
+        frac = blocked_pts / float(max(1, total_pts))
+        blocked_by_scale[sc_key] = frac
+        if brow_hits > 0 and visor_hits == 0:
+            src = "band_brow"
+        elif visor_hits > 0 and brow_hits == 0:
+            src = "visor_overhang"
+        elif brow_hits > 0 and visor_hits > 0:
+            src = "band_brow+visor_overhang"
+        else:
+            src = "clear"
+        source_by_scale[sc_key] = src
+
+        req_lift_mm = 0.0
+        if lowest_hit_z_m is not None and frac > 0.0:
+            safe_z_m = float(cfg["forehead_safe_z_studs"]) * UGC_METERS_PER_STUD
+            req_lift_mm = max(0.0, (safe_z_m - lowest_hit_z_m) * 1000.0)
+        lift_mm_by_scale[sc_key] = req_lift_mm
+        per_scale_detail[sc_key] = {
+            "blocked_rays": int(blocked_pts),
+            "total_rays": int(total_pts),
+            "blocked_frac": round(frac, 4),
+            "source": src,
+            "lowest_hit_z_mm": round(lowest_hit_z_m * 1000.0, 2) if lowest_hit_z_m is not None else None,
+            "required_lift_mm": round(req_lift_mm, 2),
+        }
+
+    res = classify_ugc_eye_sightline(
+        blocked_by_scale["classic"],
+        blocked_by_scale["normal"],
+        ugc_type=utype,
+        primary_scale_mode=scale_mode,
+        allow_eye_occlusion=allow_eye_occlusion,
+        source_by_scale=source_by_scale,
+        required_lift_mm_by_scale=lift_mm_by_scale,
+        max_raise_before_levitation_mm=max_raise_mm,
+    )
+    res["per_scale"] = per_scale_detail
+    return res
+
 
 def _is_export_ugc_mesh(ob) -> bool:
     if ob is None or ob.type != "MESH" or ob.data is None:
@@ -1453,7 +2074,7 @@ def audit_ugc_compliance_and_fit(
 
     if tris > UGC_MAX_TRIS:
         errors.append(f"{ob.name}: {tris} tris exceeds Roblox UGC limit of {UGC_MAX_TRIS}")
-    elif tris > UGC_RECOMMENDED_TRIS[1]:
+    elif tris > UGC_WARN_NEAR_CEILING_TRIS:
         warnings.append(f"{ob.name}: {tris} tris is near Roblox UGC ceiling ({UGC_MAX_TRIS})")
     elif tris < 300:
         warnings.append(f"{ob.name}: {tris} tris is very coarse (< 300); smooth silhouette curves recommended")
@@ -1578,7 +2199,24 @@ def audit_ugc_compliance_and_fit(
                     continue
                 dist_studs = dist * UGC_STUDS_PER_METER
                 signed_dot = (v.co - loc).dot(nrm)
-                if signed_dot < 0.0:
+                is_inside = signed_dot < 0.0
+                if is_inside:
+                    # Guard against false signed_dot<0 on non-convex/UV-split imported rig heads (e.g. Roblox block.obj)
+                    # by confirming true interior containment via odd-hit ray parity along +X, +Y, +Z.
+                    inside_votes = 0
+                    for r_dir in (Vector((1.0, 0.0, 0.0)), Vector((0.0, 1.0, 0.0)), Vector((0.0, 0.0, 1.0))):
+                        p_cur = v.co + r_dir * 1e-5
+                        hits = 0
+                        for _ in range(12):
+                            hl, _hn, _hi, _hd = dbvh.ray_cast(p_cur, r_dir, 4.0)
+                            if hl is None:
+                                break
+                            hits += 1
+                            p_cur = hl + r_dir * 1e-4
+                        if (hits % 2) == 1:
+                            inside_votes += 1
+                    is_inside = inside_votes >= 2
+                if is_inside:
                     # Inside dummy solid volume
                     if dist_studs > max_penetration_studs:
                         max_penetration_studs = dist_studs
@@ -1609,6 +2247,22 @@ def audit_ugc_compliance_and_fit(
         metrics["max_penetration_studs"] = round(max_penetration_studs, 4)
         metrics["min_seat_gap_studs"] = round(min_gap_studs if min_gap_studs < 1e8 else 0.0, 4)
         metrics["penetrating_verts"] = int(penetrating_verts)
+
+        # Velum Forge v3.0: Automatic Frontal Eye-Band / Sightline Clearance Audit (Classic R15 + Rthro Normal)
+        allow_occ = bool(ob.get("vf_allow_eye_occlusion"))
+        sight_res = audit_ugc_eye_sightlines(
+            acc_bvh,
+            att_mw,
+            ugc_type=spec["subcategory"],
+            scale_mode=scale_mode,
+            allow_eye_occlusion=allow_occ,
+            min_seat_gap_studs=(min_gap_studs if min_gap_studs < 1e8 else 0.0),
+        )
+        metrics["eye_sightline"] = sight_res
+        for s_err in sight_res.get("errors") or ():
+            errors.append(f"{ob.name}: {s_err}")
+        for s_warn in sight_res.get("warnings") or ():
+            warnings.append(f"{ob.name}: {s_warn}")
 
     bm.free()
     return {"errors": errors, "warnings": warnings, "metrics": metrics}

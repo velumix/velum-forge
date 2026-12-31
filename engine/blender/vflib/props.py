@@ -725,7 +725,7 @@ def _rot_pt(p: Vector, origin: Vector, rot_z: float) -> Vector:
     return Vector((origin.x + p.x * c - p.y * s, origin.y + p.x * s + p.y * c, origin.z + p.z))
 
 
-def _cap_ring_tris(
+def _cap_ring_coons(
     bm: bmesh.types.BMesh,
     ring: list[bmesh.types.BMVert],
     center_co: Vector,
@@ -735,21 +735,73 @@ def _cap_ring_tris(
     uv_g_pt: tuple[float, float] = (0.5, 0.5),
     uv_m_pt: tuple[float, float] = (0.5, 0.5),
 ) -> list[bmesh.types.BMFace]:
-    """Close a planar polygon ring with clean triangle fan (ZERO n-gons, strictly outward winding!)."""
+    """Close a closed polygon ring with a pole-free pure-quad Coons cap (`quadflow.cap_ring_coons_quad`).
+
+    Preserves domed apex displacement (`center_co` offset along ring normal -> smooth Coons dome),
+    dual-UV `GraphicUV` + `UVMap` layers with strictly non-degenerate UV area (`ZERO_UV == 0`), and
+    exact outward winding compatible with the legacy `_cap_ring_tris` signature.
+    """
+    from . import quadflow as qf
+
     uv_m, uv_g = _ensure_uv_layers(bm)
-    cv = bm.verts.new(center_co)
     n = len(ring)
-    out: list[bmesh.types.BMFace] = []
+    if n < 3:
+        return []
+    pts = [v.co for v in ring]
+    ring_ctr = sum(pts, Vector((0.0, 0.0, 0.0))) / float(n)
+    nx = ny = nz = 0.0
     for k in range(n):
-        kn = (k + 1) % n
-        tri = (cv, ring[kn], ring[k]) if flip else (cv, ring[k], ring[kn])
-        f = bm.faces.new(tri)
-        f.material_index = mat_idx
-        for l in f.loops:
-            l[uv_g].uv = uv_g_pt
-            l[uv_m].uv = uv_m_pt
-        out.append(f)
+        p0 = pts[k] - ring_ctr
+        p1 = pts[(k + 1) % n] - ring_ctr
+        nx += (p0.y - p1.y) * (p0.z + p1.z)
+        ny += (p0.z - p1.z) * (p0.x + p1.x)
+        nz += (p0.x - p1.x) * (p0.y + p1.y)
+    nrm = Vector((nx, ny, nz))
+    if nrm.length < 1e-10:
+        nrm = Vector((0.0, 0.0, 1.0))
+    else:
+        nrm.normalize()
+
+    # Exact apex offset along ring normal so domed caps (pastelito, plantain, empanada, fruit, loaf) keep volume!
+    dome_h = float((Vector(center_co) - ring_ctr).dot(nrm))
+
+    # Build a small non-degenerate UV patch around `uv_g_pt` & `uv_m_pt` so flat-color caps NEVER have ZERO_UV!
+    def _small_box(pt: tuple[float, float], half: float = 0.008) -> tuple[float, float, float, float]:
+        cx_u = max(0.002 + half, min(0.998 - half, float(pt[0])))
+        cy_v = max(0.002 + half, min(0.998 - half, float(pt[1])))
+        return (cx_u - half, cy_v - half, cx_u + half, cy_v + half)
+
+    m_box = _small_box(uv_m_pt, half=0.015)
+    g_box = _small_box(uv_g_pt, half=0.004)
+    res = qf.cap_ring_coons_quad(
+        bm,
+        ring,
+        dome_h=dome_h,
+        dome_profile="parabolic",
+        mid_ring_scale=0.58 if (n >= 12 or abs(dome_h) > 1e-4) else None,
+        flip_winding=bool(flip),
+        uv_lay=uv_m,
+        uv_box=m_box,
+        mat_idx=mat_idx,
+        smooth=abs(dome_h) > 1e-4,
+    )
+    out = res["faces"]
+    # Copy normalized planar patch UVs onto `GraphicUV` inside `g_box` (exact color sample + non-zero area!)
+    gu0, gv0, gu1, gv1 = g_box
+    mu0, mv0, mu1, mv1 = m_box
+    inv_mu = 1.0 / max(mu1 - mu0, 1e-6)
+    inv_mv = 1.0 / max(mv1 - mv0, 1e-6)
+    for f in out:
+        for lp in f.loops:
+            muv = lp[uv_m].uv
+            tx = max(0.0, min(1.0, (muv.x - mu0) * inv_mu))
+            ty = max(0.0, min(1.0, (muv.y - mv0) * inv_mv))
+            lp[uv_g].uv = (gu0 + tx * (gu1 - gu0), gv0 + ty * (gv1 - gv0))
     return out
+
+
+# Backward-compatible alias so any external caller importing `_cap_ring_tris` automatically gets Coons quads!
+_cap_ring_tris = _cap_ring_coons
 
 
 def _cap_ring_quads_oval(
@@ -780,7 +832,7 @@ def _cap_ring_quads_oval(
         polys.append([ring[half - 1], ring[half], ring[half + 1]])
     else:
         ctr = sum((v.co for v in ring), Vector((0.0, 0.0, 0.0))) / max(1, n)
-        return _cap_ring_tris(bm, ring, ctr, flip=flip, mat_idx=mat_idx, uv_g_pt=uv_g_pt, uv_m_pt=uv_m_pt)
+        return _cap_ring_coons(bm, ring, ctr, flip=flip, mat_idx=mat_idx, uv_g_pt=uv_g_pt, uv_m_pt=uv_m_pt)
 
     for vs in polys:
         verts_ord = list(reversed(vs)) if flip else vs
@@ -1016,18 +1068,18 @@ def _build_lathed_solid(
         rings.append(ring)
 
     faces: list[bmesh.types.BMFace] = []
-    # Bottom cap (outward normal -Z)
-    r_bot = rings[0]
-    c_bot = bm.verts.new(Vector((origin.x, origin.y, origin.z + profile[0][1])))
-    m_bot = profile[0][2]
-    for k in range(n_s):
-        kn = (k + 1) % n_s
-        f = bm.faces.new((c_bot, r_bot[kn], r_bot[k]))
-        f.material_index = m_bot
-        for l in f.loops:
-            l[uv_g].uv = (u0 + 0.04 * du, v0 + 0.04 * dv)
-            l[uv_m].uv = (0.1, 0.1)
-        faces.append(f)
+    # Bottom cap (outward normal -Z, pure-quad Coons cap — zero starburst poles!)
+    faces.extend(
+        _cap_ring_coons(
+            bm,
+            rings[0],
+            Vector((origin.x, origin.y, origin.z + profile[0][1])),
+            flip=True,
+            mat_idx=profile[0][2],
+            uv_g_pt=(u0 + 0.04 * du, v0 + 0.04 * dv),
+            uv_m_pt=(0.1, 0.1),
+        )
+    )
 
     # Side bands
     for ri in range(len(profile) - 1):
@@ -1055,18 +1107,18 @@ def _build_lathed_solid(
                 l[uv_m].uv = (t0, ri / max(1, len(profile) - 1))
             faces.append(f)
 
-    # Top cap (outward normal +Z)
-    r_top = rings[-1]
-    c_top = bm.verts.new(Vector((origin.x, origin.y, origin.z + profile[-1][1])))
-    m_top = profile[-1][2]
-    for k in range(n_s):
-        kn = (k + 1) % n_s
-        f = bm.faces.new((c_top, r_top[k], r_top[kn]))
-        f.material_index = m_top
-        for l in f.loops:
-            l[uv_g].uv = (u0 + 0.36 * du, v0 + 0.95 * dv)
-            l[uv_m].uv = (0.5, 0.9)
-        faces.append(f)
+    # Top cap (outward normal +Z, pure-quad Coons cap — zero starburst poles!)
+    faces.extend(
+        _cap_ring_coons(
+            bm,
+            rings[-1],
+            Vector((origin.x, origin.y, origin.z + profile[-1][1])),
+            flip=False,
+            mat_idx=profile[-1][2],
+            uv_g_pt=(u0 + 0.36 * du, v0 + 0.95 * dv),
+            uv_m_pt=(0.5, 0.9),
+        )
+    )
 
     return faces
 
@@ -1156,8 +1208,8 @@ def add_sculpted_tin_can(
         lift = 0.0020 if ca > 0.35 else 0.0
         r_bot.append(bm.verts.new(_rot_pt(Vector((px, py, zb_t)), origin, rot_z)))
         r_top.append(bm.verts.new(_rot_pt(Vector((px, py, zt_t + lift)), origin, rot_z)))
-    faces.extend(_cap_ring_tris(bm, r_bot, _rot_pt(Vector((r * 0.16, 0.0, zb_t)), origin, rot_z), flip=True, mat_idx=mat_metal, uv_g_pt=uv_pt))
-    faces.extend(_cap_ring_tris(bm, r_top, _rot_pt(Vector((r * 0.16, 0.0, zt_t + 0.0010)), origin, rot_z), flip=False, mat_idx=mat_metal, uv_g_pt=uv_pt))
+    faces.extend(_cap_ring_coons(bm, r_bot, _rot_pt(Vector((r * 0.16, 0.0, zb_t)), origin, rot_z), flip=True, mat_idx=mat_metal, uv_g_pt=uv_pt))
+    faces.extend(_cap_ring_coons(bm, r_top, _rot_pt(Vector((r * 0.16, 0.0, zt_t + 0.0010)), origin, rot_z), flip=False, mat_idx=mat_metal, uv_g_pt=uv_pt))
     for ti in range(n_tab):
         tn = (ti + 1) % n_tab
         f = bm.faces.new((r_bot[ti], r_bot[tn], r_top[tn], r_top[ti]))
@@ -1304,7 +1356,7 @@ def add_sculpted_gable_carton(
 
     faces: list[bmesh.types.BMFace] = []
     faces.extend(
-        _cap_ring_tris(
+        _cap_ring_coons(
             bm, rings[0], _rot_pt(Vector((0.0, 0.0, 0.0)), origin, rot_z),
             flip=True, mat_idx=mat_body,
             uv_g_pt=(u0 + 0.36 * du, v0 + 0.03 * dv), uv_m_pt=(0.2, 0.2),
@@ -1329,7 +1381,7 @@ def add_sculpted_gable_carton(
                 l[uv_m].uv = (k / 8.0, ri / 4.0)
             faces.append(f)
     faces.extend(
-        _cap_ring_tris(
+        _cap_ring_coons(
             bm, rings[-1], _rot_pt(Vector((0.0, 0.0, h_fin)), origin, rot_z),
             flip=False, mat_idx=mat_body,
             uv_g_pt=(u0 + 0.36 * du, v0 + 0.96 * dv), uv_m_pt=(0.5, 0.96),
@@ -1354,7 +1406,7 @@ def add_sculpted_gable_carton(
             pt_w = cap_origin + (tilt_m @ Vector((r_c * math.cos(ang), r_c * math.sin(ang), z_c)))
             ring.append(bm.verts.new(pt_w))
         cap_rings.append(ring)
-    faces.extend(_cap_ring_tris(bm, cap_rings[0], cap_origin + (tilt_m @ Vector((0.0, 0.0, cap_prof[0][1]))), flip=True, mat_idx=mat_cap, uv_g_pt=(u0 + 0.36 * du, v0 + 0.95 * dv)))
+    faces.extend(_cap_ring_coons(bm, cap_rings[0], cap_origin + (tilt_m @ Vector((0.0, 0.0, cap_prof[0][1]))), flip=True, mat_idx=mat_cap, uv_g_pt=(u0 + 0.36 * du, v0 + 0.95 * dv)))
     for ri in range(len(cap_rings) - 1):
         ra, rb = cap_rings[ri], cap_rings[ri + 1]
         for k in range(n_s):
@@ -1365,7 +1417,7 @@ def add_sculpted_gable_carton(
                 l[uv_g].uv = (u0 + 0.36 * du, v0 + 0.95 * dv)
                 l[uv_m].uv = (k / n_s, ri / 3.0)
             faces.append(f)
-    faces.extend(_cap_ring_tris(bm, cap_rings[-1], cap_origin + (tilt_m @ Vector((0.0, 0.0, cap_prof[-1][1]))), flip=False, mat_idx=mat_cap, uv_g_pt=(u0 + 0.36 * du, v0 + 0.95 * dv)))
+    faces.extend(_cap_ring_coons(bm, cap_rings[-1], cap_origin + (tilt_m @ Vector((0.0, 0.0, cap_prof[-1][1]))), flip=False, mat_idx=mat_cap, uv_g_pt=(u0 + 0.36 * du, v0 + 0.95 * dv)))
     return faces
 
 
@@ -1447,7 +1499,7 @@ def add_sculpted_handled_jug(
 
     faces: list[bmesh.types.BMFace] = []
     faces.extend(
-        _cap_ring_tris(
+        _cap_ring_coons(
             bm, rings[0], _rot_pt(Vector((0.0, 0.0, 0.0)), origin, rot_z),
             flip=True, mat_idx=mat_body,
             uv_g_pt=(u0 + 0.05 * du, v0 + 0.05 * dv), uv_m_pt=(0.2, 0.2),
@@ -1494,7 +1546,7 @@ def add_sculpted_handled_jug(
             faces.append(f)
 
     faces.extend(
-        _cap_ring_tris(
+        _cap_ring_coons(
             bm, rings[-1], _rot_pt(Vector((-hx * 0.22, 0.0, height)), origin, rot_z),
             flip=False, mat_idx=mat_cap,
             uv_g_pt=(u0 + 0.36 * du, v0 + 0.95 * dv), uv_m_pt=(0.5, 0.95),
@@ -1598,7 +1650,7 @@ def add_sculpted_standup_pouch(
     n_ring = 2 * n_half
     faces: list[bmesh.types.BMFace] = []
     faces.extend(
-        _cap_ring_tris(
+        _cap_ring_coons(
             bm, rings[0], _rot_pt(Vector((0.0, 0.0, 0.0)), origin, rot_z),
             flip=True, mat_idx=mat_pouch,
             uv_g_pt=(u0 + 0.36 * du, v0 + 0.04 * dv), uv_m_pt=(0.5, 0.1),
@@ -1625,7 +1677,7 @@ def add_sculpted_standup_pouch(
                 l[uv_m].uv = (k / n_ring, ri / max(1, len(rings) - 1))
             faces.append(f)
     faces.extend(
-        _cap_ring_tris(
+        _cap_ring_coons(
             bm, rings[-1], _rot_pt(Vector((0.0, 0.0, height)), origin, rot_z),
             flip=False, mat_idx=mat_pouch,
             uv_g_pt=(u0 + 0.36 * du, v0 + 0.96 * dv), uv_m_pt=(0.5, 0.96),
@@ -1832,8 +1884,8 @@ def add_sculpted_fruit(
 
         c0 = _rot_pt(curve_pts[0] - tans[0] * (0.004 * s), origin, rot_z)
         c1 = _rot_pt(curve_pts[-1] + tans[-1] * (0.002 * s), origin, rot_z)
-        faces.extend(_cap_ring_tris(bm, rings[0], c0, flip=True, mat_idx=st_m))
-        faces.extend(_cap_ring_tris(bm, rings[-1], c1, flip=False, mat_idx=st_m))
+        faces.extend(_cap_ring_coons(bm, rings[0], c0, flip=True, mat_idx=st_m))
+        faces.extend(_cap_ring_coons(bm, rings[-1], c1, flip=False, mat_idx=st_m))
         for si in range(n_steps - 1):
             ra, rb = rings[si], rings[si + 1]
             # Only slender stem neck (`si == 0`) gets dark stem material; body & tip stay golden plantain!
@@ -1921,15 +1973,18 @@ def add_sculpted_fruit(
                 ring.append(bm.verts.new(_rot_pt(Vector((px, py, pz)), origin, rot_z)))
             rings.append(ring)
 
-        cb = bm.verts.new(_rot_pt(Vector((0.0, 0.0, zb_c)), origin, rot_z))
-        ct = bm.verts.new(_rot_pt(Vector((0.0, 0.0, zt_c)), origin, rot_z))
-        for k in range(n_s):
-            kn = (k + 1) % n_s
-            fb = bm.faces.new((cb, rings[0][kn], rings[0][k]))
-            fb.material_index = mat_fruit
-            ft = bm.faces.new((ct, rings[-1][k], rings[-1][kn]))
-            ft.material_index = st_m if k_low in ("orange", "lime", "avocado") else mat_fruit
-            faces.extend((fb, ft))
+        faces.extend(
+            _cap_ring_coons(
+                bm, rings[0], _rot_pt(Vector((0.0, 0.0, zb_c)), origin, rot_z),
+                flip=True, mat_idx=mat_fruit,
+            )
+        )
+        faces.extend(
+            _cap_ring_coons(
+                bm, rings[-1], _rot_pt(Vector((0.0, 0.0, zt_c)), origin, rot_z),
+                flip=False, mat_idx=(st_m if k_low in ("orange", "lime", "avocado") else mat_fruit),
+            )
+        )
         for ri in range(len(rings) - 1):
             ra, rb = rings[ri], rings[ri + 1]
             for k in range(n_s):
@@ -2004,16 +2059,10 @@ def add_sculpted_bakery_item(
                     pz += slash * cz_u
                 ring.append(bm.verts.new(_rot_pt(Vector((lx, py, max(0.0, pz))), origin, rot_z)))
             rings.append(ring)
-        c0 = bm.verts.new(_rot_pt(Vector((-0.178 * s, 0.0, 0.016 * s)), origin, rot_z))
-        c1 = bm.verts.new(_rot_pt(Vector(( 0.178 * s, 0.0, 0.016 * s)), origin, rot_z))
-        for k in range(n_c):
-            kn = (k + 1) % n_c
-            # Check: at -X cap, outward is -X; ring goes CCW in (Y,Z) -> (c0, r[kn], r[k]) faces -X!
-            f0 = bm.faces.new((c0, rings[0][kn], rings[0][k]))
-            f0.material_index = mat_crust
-            f1 = bm.faces.new((c1, rings[-1][k], rings[-1][kn]))
-            f1.material_index = mat_crust
-            faces.extend((f0, f1))
+        c0_pt = _rot_pt(Vector((-0.178 * s, 0.0, 0.016 * s)), origin, rot_z)
+        c1_pt = _rot_pt(Vector(( 0.178 * s, 0.0, 0.016 * s)), origin, rot_z)
+        faces.extend(_cap_ring_coons(bm, rings[0], c0_pt, flip=True, mat_idx=mat_crust))
+        faces.extend(_cap_ring_coons(bm, rings[-1], c1_pt, flip=False, mat_idx=mat_crust))
         for ix in range(n_x - 1):
             ra, rb = rings[ix], rings[ix + 1]
             for k in range(n_c):
@@ -2034,8 +2083,8 @@ def add_sculpted_bakery_item(
         for zv, sc_l in z_layers:
             pts_12 = _filleted_rect_pts_12(hx * sc_l, hy * sc_l, min(hx, hy) * 0.28 * sc_l)
             rings.append([bm.verts.new(_rot_pt(Vector((px, py, zv)), origin, rot_z)) for px, py in pts_12])
-        faces.extend(_cap_ring_tris(bm, rings[0], _rot_pt(Vector((0.0, 0.0, 0.0)), origin, rot_z), flip=True, mat_idx=mat_crust))
-        faces.extend(_cap_ring_tris(bm, rings[-1], _rot_pt(Vector((0.0, 0.0, hz * 1.14)), origin, rot_z), flip=False, mat_idx=gl_m))
+        faces.extend(_cap_ring_coons(bm, rings[0], _rot_pt(Vector((0.0, 0.0, 0.0)), origin, rot_z), flip=True, mat_idx=mat_crust))
+        faces.extend(_cap_ring_coons(bm, rings[-1], _rot_pt(Vector((0.0, 0.0, hz * 1.14)), origin, rot_z), flip=False, mat_idx=gl_m))
         for ri in range(len(rings) - 1):
             ra, rb = rings[ri], rings[ri + 1]
             for k in range(12):
@@ -2073,8 +2122,8 @@ def add_sculpted_bakery_item(
         # Caps: at si=0 (outward -Y), ring is CW viewed from +Y -> (c0, r[kn], r[k]) has normal -Y (OUTWARD!)
         c0 = _rot_pt(centers[0] + Vector((0.0, -0.006 * s, 0.0)), origin, rot_z)
         c1 = _rot_pt(centers[-1] + Vector((0.0,  0.006 * s, 0.0)), origin, rot_z)
-        faces.extend(_cap_ring_tris(bm, rings[0], c0, flip=True, mat_idx=mat_crust))
-        faces.extend(_cap_ring_tris(bm, rings[-1], c1, flip=False, mat_idx=mat_crust))
+        faces.extend(_cap_ring_coons(bm, rings[0], c0, flip=True, mat_idx=mat_crust))
+        faces.extend(_cap_ring_coons(bm, rings[-1], c1, flip=False, mat_idx=mat_crust))
         for si in range(n_s_e - 1):
             ra, rb = rings[si], rings[si + 1]
             for k in range(n_c):
@@ -2223,7 +2272,7 @@ def add_shipping_carton(
         _ring8(hx - 0.003, hy - 0.003, rc, h),
     ]
     faces: list[bmesh.types.BMFace] = []
-    faces.extend(_cap_ring_tris(bm, rings[0], _rot_pt(Vector((0.0, 0.0, 0.0)), origin, rot_z), flip=True, mat_idx=mat_carton, uv_g_pt=(0.5, 0.08)))
+    faces.extend(_cap_ring_coons(bm, rings[0], _rot_pt(Vector((0.0, 0.0, 0.0)), origin, rot_z), flip=True, mat_idx=mat_carton, uv_g_pt=(0.5, 0.08)))
     v_lv = [0.02, 0.06, 0.84, 0.88]
     for ri in range(len(rings) - 1):
         ra, rb = rings[ri], rings[ri + 1]
@@ -2241,5 +2290,813 @@ def add_shipping_carton(
                 l[uv_g].uv = uvp
                 l[uv_m].uv = (k / 8.0, ri / 3.0)
             faces.append(f)
-    faces.extend(_cap_ring_tris(bm, rings[-1], _rot_pt(Vector((0.0, 0.0, h)), origin, rot_z), flip=False, mat_idx=mat_carton, uv_g_pt=(0.5, 0.93)))
+    faces.extend(
+        _cap_ring_coons(bm, rings[-1], _rot_pt(Vector((0.0, 0.0, h)), origin, rot_z), flip=False, mat_idx=mat_carton, uv_g_pt=(0.5, 0.93))
+    )
     return faces
+
+
+# ---------------------------------------------------------------------------
+# v3.2 Museum-Grade Fine-Dining Tableware & Folded Linen Primitives (`vflib.props.*`)
+# ---------------------------------------------------------------------------
+
+def _v32_copy_local_tableware(
+    bm_dst: bmesh.types.BMesh,
+    bm_src: bmesh.types.BMesh,
+    *,
+    origin: tuple[float, float, float],
+    yaw_rad: float = 0.0,
+    zone_name: str | None = None,
+    zone_meta: dict[int, str] | None = None,
+) -> list[bmesh.types.BMFace]:
+    """Ensure outward normals, transform local tableware BMesh into `bm_dst`, assign UVs & zone tags."""
+    from . import quadflow as vf_quadflow
+
+    vf_quadflow.ensure_all_islands_outward(bm_src)
+    bm_src.normal_update()
+    uv_m, uv_g = _ensure_uv_layers(bm_dst)
+    orig_v = Vector((float(origin[0]), float(origin[1]), float(origin[2])))
+    cy, sy = math.cos(float(yaw_rad)), math.sin(float(yaw_rad))
+
+    vmap = {}
+    for v in bm_src.verts:
+        lx, ly, lz = float(v.co.x), float(v.co.y), float(v.co.z)
+        wx = orig_v.x + lx * cy - ly * sy
+        wy = orig_v.y + lx * sy + ly * cy
+        wz = orig_v.z + lz
+        vmap[v] = bm_dst.verts.new((wx, wy, wz))
+
+    src_uv = bm_src.loops.layers.uv.get("UVMap")
+    created: list[bmesh.types.BMFace] = []
+    for f in bm_src.faces:
+        nf = bm_dst.faces.new([vmap[v] for v in f.verts])
+        nf.material_index = f.material_index
+        nf.smooth = f.smooth
+        if src_uv is not None:
+            for ls, ld in zip(f.loops, nf.loops):
+                u_val = ls[src_uv].uv
+                ld[uv_m].uv = u_val
+                ld[uv_g].uv = u_val
+        else:
+            for ld in nf.loops:
+                co = ld.vert.co
+                ld[uv_m].uv = (float(co.x) * 4.0, float(co.y) * 4.0)
+                ld[uv_g].uv = (0.5, 0.5)
+        created.append(nf)
+
+    if zone_name and created:
+        vf_quadflow.tag_faces_zone(bm_dst, created, zone_name, zone_meta)
+    return created
+
+
+def add_porcelain_plate_bmesh(
+    bm: bmesh.types.BMesh,
+    *,
+    center: tuple[float, float, float] = (0.0, 0.0, 0.0),
+    outer_radius: float = 0.140,
+    well_radius: float = 0.088,
+    height: float = 0.022,
+    rim_thickness: float = 0.005,
+    foot_ring_radius: float = 0.078,
+    segs: int = 36,
+    mat_idx: int = 0,
+    accent_rim_mat_idx: int | None = None,
+    zone_name: str = "tableware_plate",
+    zone_meta: dict[int, str] | None = None,
+) -> list[bmesh.types.BMFace]:
+    """Build a smooth glazed fine-dining porcelain dinner/charger plate with raised foot ring & concave rim (v3.2).
+
+    Enforces `segs >= 28` (default `36`, pure quads with pole-free Coons center caps, grounded at `center[2]`).
+    """
+    from . import quadflow as vf_quadflow
+
+    ns = int(segs)
+    if ns < 28:
+        raise ValueError(
+            f"add_porcelain_plate_bmesh requires segs >= 28 for smooth circular plates (got {ns})"
+        )
+    if ns % 2 == 1:
+        ns += 1
+
+    r_out = max(0.055, float(outer_radius))
+    r_well = max(0.030, min(r_out - 0.018, float(well_radius)))
+    r_foot = max(0.028, min(r_well + 0.004, float(foot_ring_radius)))
+    h = max(0.010, float(height))
+    rt = max(0.003, min(0.010, float(rim_thickness)))
+    m_base = int(mat_idx)
+    m_rim = int(mat_idx if accent_rim_mat_idx is None else accent_rim_mat_idx)
+
+    z_well = max(0.0045, min(h * 0.45, rt + 0.0022))
+    r_cap = max(0.016, r_foot * 0.42)
+    # Continuous 14-point fine bone-china revolved cross-section `(radius, z, mat_idx)`
+    profile = [
+        (r_cap, 0.0024, m_base),                                 # 0 inner recessed underside base
+        (r_foot - 0.007, 0.0022, m_base),                        # 1 inside foot shoulder
+        (r_foot - 0.003, 0.0000, m_base),                        # 2 grounded foot ring inner edge (z=0)
+        (r_foot + 0.003, 0.0000, m_base),                        # 3 grounded foot ring outer edge (z=0)
+        (r_foot + 0.014, 0.0038, m_base),                        # 4 outer foot bevel
+        (r_well + 0.35 * (r_out - r_well), h * 0.36, m_base),    # 5 underside belly curve
+        (r_out - 0.006, h - rt * 0.70, m_base),                  # 6 outer underside lip sweep
+        (r_out, h - rt * 0.28, m_rim),                           # 7 outer lip apex
+        (r_out - 0.0018, h, m_rim),                              # 8 beaded top rim crest
+        (r_out - 0.0075, h - 0.0014, m_base),                    # 9 inner rim roll-in
+        (r_well + 0.50 * (r_out - r_well), z_well + 0.42 * (h - z_well), m_base),  # 10 concave marli mid
+        (r_well + 0.010, z_well + 0.0032, m_base),               # 11 marli-to-well fillet
+        (r_well, z_well + 0.0004, m_base),                       # 12 flat dining well perimeter
+        (r_cap, z_well, m_base),                                 # 13 well inner ring for Coons cap
+    ]
+
+    bm_loc = bmesh.new()
+    uv_lay = bm_loc.loops.layers.uv.new("UVMap")
+    rings: list[list[bmesh.types.BMVert]] = []
+    for rv, zv, _mi in profile:
+        rg = []
+        for k in range(ns):
+            a = math.tau * k / float(ns)
+            rg.append(bm_loc.verts.new((rv * math.cos(a), rv * math.sin(a), zv)))
+        rings.append(rg)
+
+    for si in range(len(rings) - 1):
+        ra, rb = rings[si], rings[si + 1]
+        mi = int(profile[si][2])
+        v0 = si / float(len(rings) - 1)
+        v1 = (si + 1) / float(len(rings) - 1)
+        for k in range(ns):
+            kn = (k + 1) % ns
+            f = bm_loc.faces.new((ra[k], ra[kn], rb[kn], rb[k]))
+            f.material_index = mi
+            f.smooth = True
+            u0, u1 = k / float(ns), (k + 1) / float(ns)
+            for lp, uvc in zip(f.loops, ((u0, v0), (u1, v0), (u1, v1), (u0, v1))):
+                lp[uv_lay].uv = uvc
+
+    cap_bot = vf_quadflow.cap_ring_coons_quad(bm_loc, rings[0], flip_winding=True, mat_idx=m_base, smooth=False)
+    cap_top = vf_quadflow.cap_ring_coons_quad(bm_loc, rings[-1], flip_winding=False, mat_idx=m_base, smooth=True)
+    for fc in cap_bot.get("faces", ()) + cap_top.get("faces", ()):
+        for lp in fc.loops:
+            lp[uv_lay].uv = (0.5 + float(lp.vert.co.x) / (2.2 * r_out), 0.5 + float(lp.vert.co.y) / (2.2 * r_out))
+
+    created = _v32_copy_local_tableware(bm, bm_loc, origin=center, yaw_rad=0.0, zone_name=zone_name, zone_meta=zone_meta)
+    bm_loc.free()
+    return created
+
+
+def add_folded_linen_napkin_bmesh(
+    bm: bmesh.types.BMesh,
+    *,
+    center: tuple[float, float, float] = (0.0, 0.0, 0.0),
+    width: float = 0.095,
+    length: float = 0.185,
+    height: float = 0.016,
+    fold_style: str = "pocket_trifold",
+    yaw_rad: float = 0.0,
+    mat_idx: int = 0,
+    zone_name: str = "tableware_linen_napkin",
+    zone_meta: dict[int, str] | None = None,
+) -> list[bmesh.types.BMFace]:
+    """Build a softly draped 3-layer folded Belgian linen napkin with rounded 180-deg cloth folds (v3.2).
+
+    Replaces flat rigid napkin blocks with ~220+ smooth organic fabric quads (layered fold creases,
+    soft pillow crown, slumped corners, grounded at `center[2]`).
+    """
+    w = max(0.05, float(width))
+    l = max(0.08, float(length))
+    h = max(0.008, float(height))
+    hw = 0.5 * w
+    hl = 0.5 * l
+    style = str(fold_style or "pocket_trifold").strip().lower()
+
+    # 20-vertex closed multi-layer cloth cross-section `(u_x in [-1, 1], u_z in [0, 1])`:
+    # Left edge has soft rounded 180-deg continuous fold; right edge shows 3 stepped folded linen layers!
+    sec_norm = [
+        # Bottom resting cloth ply (left -> right, idx 0..4)
+        (-0.92, 0.04),
+        (-0.52, 0.00),
+        (0.00, 0.00),
+        (0.52, 0.00),
+        (0.95, 0.05),
+        # Right edge: 3 layered cloth folds with realistic shadow indents (idx 5..9)
+        (1.00, 0.22),
+        (0.91, 0.36),   # crease between ply 1 & ply 2
+        (0.99, 0.54),
+        (0.90, 0.68),   # crease between ply 2 & top ply 3
+        (0.97, 0.86),
+        # Top softly domed cloth crown (right -> left, idx 10..14)
+        (0.84, 0.98),
+        (0.45, 1.00),
+        (0.00, 1.00),
+        (-0.45, 0.99),
+        (-0.85, 0.95),
+        # Left edge: smooth rounded 180-deg linen fold nose (idx 15..19)
+        (-0.97, 0.80),
+        (-1.00, 0.60),
+        (-0.96, 0.44),  # gentle mid-fold tuck
+        (-1.00, 0.26),
+        (-0.97, 0.12),
+    ]
+    n_p = len(sec_norm)  # 20 (even -> clean 9-quad end caps!)
+    n_len = 10
+
+    bm_loc = bmesh.new()
+    uv_lay = bm_loc.loops.layers.uv.new("UVMap")
+    rings: list[list[bmesh.types.BMVert]] = []
+
+    for si in range(n_len + 1):
+        v_t = si / float(n_len)  # 0..1 along length (-Y -> +Y)
+        s_sym = 2.0 * v_t - 1.0  # -1..+1
+        y_base = s_sym * hl
+        # Natural cloth swell in middle & soft corner slump at the ends
+        end_taper = 1.0 - 0.055 * (s_sym ** 4)
+        dome_l = math.sin(math.pi * max(0.0, min(1.0, v_t)))
+        # Subtle diagonal pocket flap ridge on top ply when `pocket_trifold`
+        pocket_bump = 0.0022 * math.exp(-((v_t - 0.64) / 0.14) ** 2) if style == "pocket_trifold" else 0.0
+        rg: list[bmesh.types.BMVert] = []
+        for ux, uz in sec_norm:
+            # Slight organic drape wave along cloth length
+            w_eff = hw * end_taper * (1.0 + 0.015 * math.sin(math.pi * 2.0 * v_t + ux * 1.1))
+            px = ux * w_eff
+            # Soft rounded pillowing on upper surface, firmly grounded (z >= 0) underneath
+            pillow = 0.0032 * dome_l * (1.0 - 0.72 * (ux * ux)) if uz > 0.75 else 0.0
+            pocket_z = pocket_bump * (0.5 + 0.5 * ux) if uz > 0.75 else 0.0
+            slump = 0.78 + 0.22 * dome_l
+            pz = max(0.0, uz * h * slump + pillow + pocket_z)
+            # Slightly rounded end-hem curvature in Y
+            py = y_base - math.copysign(0.0035 * (ux * ux) * (abs(s_sym) ** 3), s_sym)
+            rg.append(bm_loc.verts.new((px, py, pz)))
+        rings.append(rg)
+
+    for si in range(n_len):
+        ra, rb = rings[si], rings[si + 1]
+        v0, v1 = si / float(n_len), (si + 1) / float(n_len)
+        for k in range(n_p):
+            kn = (k + 1) % n_p
+            f = bm_loc.faces.new((ra[k], rb[k], rb[kn], ra[kn]))
+            f.material_index = int(mat_idx)
+            f.smooth = True
+            u0, u1 = k / float(n_p), (k + 1) / float(n_p)
+            for lp, uvc in zip(f.loops, ((u0, v0), (u0, v1), (u1, v1), (u1, v0))):
+                lp[uv_lay].uv = uvc
+
+    # Pure-quad end caps pairing bottom chain (0..9) with reversed top chain (19..10) -> 9 clean quads/end!
+    for is_front in (False, True):
+        rg = rings[-1] if is_front else rings[0]
+        # Pair k with (n_p - 1 - k) for k = 0..8 -> quad (rg[k], rg[k+1], rg[n_p-2-k], rg[n_p-1-k])
+        for k in range(n_p // 2 - 1):
+            a0, a1 = k, k + 1
+            b0, b1 = n_p - 1 - k, n_p - 2 - k
+            quad = (rg[a0], rg[a1], rg[b1], rg[b0]) if is_front else (rg[a1], rg[a0], rg[b0], rg[b1])
+            fc = bm_loc.faces.new(quad)
+            fc.material_index = int(mat_idx)
+            fc.smooth = True
+            for lp in fc.loops:
+                lp[uv_lay].uv = (0.5 + float(lp.vert.co.x) / max(1e-4, w), float(lp.vert.co.z) / max(1e-4, h))
+
+    created = _v32_copy_local_tableware(bm, bm_loc, origin=center, yaw_rad=yaw_rad, zone_name=zone_name, zone_meta=zone_meta)
+    bm_loc.free()
+    return created
+
+
+def add_sculpted_cutlery_fork_bmesh(
+    bm: bmesh.types.BMesh,
+    *,
+    origin: tuple[float, float, float] = (0.0, 0.0, 0.0),
+    length: float = 0.205,
+    yaw_rad: float = 0.0,
+    mat_idx: int = 0,
+    detail_tier: str = "high",
+    zone_name: str = "tableware_fork",
+    zone_meta: dict[int, str] | None = None,
+) -> list[bmesh.types.BMFace]:
+    """Build a museum-grade sculpted 4-tine stainless steel dinner fork in 100% pure quads (v3.2).
+
+    Features ergonomic teardrop handle, slender arched concave throat, flared dished shoulder, and
+    4 distinct curved tapered tines (`~260` pure quads, ONE closed watertight manifold, grounded at `origin[2]`).
+    """
+    L = max(0.12, float(length))
+    scl = L / 0.205
+    # 7 width intervals across X = [Tine0, Gap0, Tine1, Gap1, Tine2, Gap2, Tine3] -> 8 X stations!
+    # Normalized X offsets at tine base: 4 tines (each ~2.6 mm) + 3 gaps (each ~2.8 mm) = ~18.8 mm total width
+    x_norm_8 = (-1.00, -0.71, -0.44, -0.15, 0.15, 0.44, 0.71, 1.00)
+
+    # Body stations `(t_len, half_width_m, thick_m, z_base_m, cup_depth_m)` from butt (t=0) to tine root (t=0.73)
+    body_specs = [
+        (0.000, 0.0042 * scl, 0.0018 * scl, 0.0022 * scl, 0.0000),  # 0 rounded teardrop butt tip
+        (0.028, 0.0078 * scl, 0.0034 * scl, 0.0006 * scl, 0.0000),  # 1 butt curve
+        (0.120, 0.0092 * scl, 0.0038 * scl, 0.0000 * scl, 0.0000),  # 2 ergonomic handle belly (grounded z=0!)
+        (0.280, 0.0074 * scl, 0.0034 * scl, 0.0012 * scl, 0.0000),  # 3 mid-handle taper
+        (0.450, 0.0046 * scl, 0.0029 * scl, 0.0038 * scl, 0.0000),  # 4 arched neck rise
+        (0.560, 0.0034 * scl, 0.0027 * scl, 0.0052 * scl, 0.0000),  # 5 slender concave throat
+        (0.630, 0.0056 * scl, 0.0024 * scl, 0.0030 * scl, 0.0006 * scl),  # 6 shoulder flare begin
+        (0.680, 0.0098 * scl, 0.0021 * scl, 0.0008 * scl, 0.0018 * scl),  # 7 dished bowl curve
+        (0.730, 0.0116 * scl, 0.0019 * scl, 0.0000 * scl, 0.0024 * scl),  # 8 tine root (grounded heel z=0!)
+    ]
+
+    bm_loc = bmesh.new()
+    uv_lay = bm_loc.loops.layers.uv.new("UVMap")
+
+    top_rows: list[list[bmesh.types.BMVert]] = []
+    bot_rows: list[list[bmesh.types.BMVert]] = []
+    for t_l, hw, thk, zb, cup in body_specs:
+        y_v = (t_l - 0.5) * L
+        t_row, b_row = [], []
+        for xn in x_norm_8:
+            # Oval thickness profile across width on handle; dished concave curl on shoulder
+            edge_round = math.sqrt(max(0.18, 1.0 - 0.65 * (xn * xn))) if cup < 1e-5 else 1.0
+            z_cup = cup * (xn * xn)
+            z_lo = zb + z_cup + (0.20 * thk * (1.0 - edge_round))
+            z_hi = z_lo + thk * edge_round
+            t_row.append(bm_loc.verts.new((xn * hw, y_v, z_hi)))
+            b_row.append(bm_loc.verts.new((xn * hw, y_v, z_lo)))
+        top_rows.append(t_row)
+        bot_rows.append(b_row)
+
+    # Connect continuous body stations (s = 0..7)
+    for si in range(len(body_specs) - 1):
+        ta, tb = top_rows[si], top_rows[si + 1]
+        ba, bb = bot_rows[si], bot_rows[si + 1]
+        for c in range(7):
+            ft = bm_loc.faces.new((ta[c], ta[c + 1], tb[c + 1], tb[c]))
+            fb = bm_loc.faces.new((ba[c + 1], ba[c], bb[c], bb[c + 1]))
+            for fc in (ft, fb):
+                fc.material_index = int(mat_idx)
+                fc.smooth = True
+        fl = bm_loc.faces.new((ba[0], ta[0], tb[0], bb[0]))
+        fr = bm_loc.faces.new((ta[7], ba[7], bb[7], tb[7]))
+        for fc in (fl, fr):
+            fc.material_index = int(mat_idx)
+            fc.smooth = True
+
+    # Cap handle butt cleanly (`s = 0`, 7 pure quads)
+    for c in range(7):
+        f_butt = bm_loc.faces.new((bot_rows[0][c], bot_rows[0][c + 1], top_rows[0][c + 1], top_rows[0][c]))
+        f_butt.material_index = int(mat_idx)
+        f_butt.smooth = True
+
+    # At tine root (`s = -1`), cap the 3 inter-tine slots cleanly & extrude 4 independent curved tapered tines!
+    root_t = top_rows[-1]
+    root_b = bot_rows[-1]
+    for gap_c in (1, 3, 5):
+        f_gap = bm_loc.faces.new((root_t[gap_c], root_t[gap_c + 1], root_b[gap_c + 1], root_b[gap_c]))
+        f_gap.material_index = int(mat_idx)
+        f_gap.smooth = True
+
+    # 4 curved tapered tines (`t = 0.73 -> 1.00`, curving smoothly upward +6.5 mm toward sharp fine-dining tips!)
+    tine_steps = [
+        (0.80, 0.90, 0.85, 0.0010 * scl),
+        (0.88, 0.74, 0.68, 0.0028 * scl),
+        (0.95, 0.50, 0.48, 0.0052 * scl),
+        (1.00, 0.28, 0.30, 0.0068 * scl),
+    ]
+    base_hw = body_specs[-1][1]
+    base_thk = body_specs[-1][2]
+    base_cup = body_specs[-1][4]
+
+    for tine_c in (0, 2, 4, 6):
+        x0_r = x_norm_8[tine_c] * base_hw
+        x1_r = x_norm_8[tine_c + 1] * base_hw
+        xc_r = 0.5 * (x0_r + x1_r)
+        tw_r = 0.5 * (x1_r - x0_r)
+        xn_mid = 0.5 * (x_norm_8[tine_c] + x_norm_8[tine_c + 1])
+
+        prev_quad = (root_b[tine_c], root_b[tine_c + 1], root_t[tine_c + 1], root_t[tine_c])
+        for t_l, w_frac, thk_frac, z_lift in tine_steps:
+            y_v = (t_l - 0.5) * L
+            # Outer tines curve very slightly inward toward tip for refined European flatware silhouette
+            xc_cur = xc_r * (1.0 - 0.06 * ((t_l - 0.73) / 0.27))
+            hw_t = tw_r * w_frac
+            thk_t = base_thk * thk_frac
+            z_lo = z_lift + base_cup * (xn_mid * xn_mid) * (1.0 - 0.45 * ((t_l - 0.73) / 0.27))
+            z_hi = z_lo + thk_t
+            vb0 = bm_loc.verts.new((xc_cur - hw_t, y_v, z_lo))
+            vb1 = bm_loc.verts.new((xc_cur + hw_t, y_v, z_lo))
+            vt1 = bm_loc.verts.new((xc_cur + hw_t, y_v, z_hi))
+            vt0 = bm_loc.verts.new((xc_cur - hw_t, y_v, z_hi))
+            cur_quad = (vb0, vb1, vt1, vt0)
+            for k in range(4):
+                kn = (k + 1) % 4
+                f_side = bm_loc.faces.new((prev_quad[k], prev_quad[kn], cur_quad[kn], cur_quad[k]))
+                f_side.material_index = int(mat_idx)
+                f_side.smooth = True
+            prev_quad = cur_quad
+        # Pure-quad rounded chisel tip cap
+        f_tip = bm_loc.faces.new((prev_quad[0], prev_quad[1], prev_quad[2], prev_quad[3]))
+        f_tip.material_index = int(mat_idx)
+        f_tip.smooth = True
+
+    for f in bm_loc.faces:
+        for lp in f.loops:
+            lp[uv_lay].uv = (
+                0.5 + float(lp.vert.co.x) / max(1e-4, 0.030 * scl),
+                0.5 + float(lp.vert.co.y) / max(1e-4, L),
+            )
+
+    created = _v32_copy_local_tableware(bm, bm_loc, origin=origin, yaw_rad=yaw_rad, zone_name=zone_name, zone_meta=zone_meta)
+    bm_loc.free()
+    return created
+
+
+def add_sculpted_cutlery_knife_bmesh(
+    bm: bmesh.types.BMesh,
+    *,
+    origin: tuple[float, float, float] = (0.0, 0.0, 0.0),
+    length: float = 0.228,
+    yaw_rad: float = 0.0,
+    mat_idx: int = 0,
+    detail_tier: str = "high",
+    zone_name: str = "tableware_knife",
+    zone_meta: dict[int, str] | None = None,
+) -> list[bmesh.types.BMFace]:
+    """Build a sculpted forged stainless dinner knife with oval handle, bolster collar & tapered blade (v3.2).
+
+    Cutting edge faces `-X` (inward toward the plate when positioned on the right side of a place setting!),
+    100% pure quads (~180 quads, ONE closed watertight manifold grounded at `origin[2]`).
+    """
+    L = max(0.14, float(length))
+    scl = L / 0.228
+    ns = 12  # Even 12-vertex cross-section -> smooth oval handle, bolster, wedge blade & 5-quad end caps!
+
+    # Cross-section mode blends smoothly from oval handle (`blade_blend=0`) to asymmetric wedge blade (`blade_blend=1`):
+    # `(t_len, width_x_m, thick_z_m, x_shift_m, blade_blend)`
+    stations = [
+        (0.000, 0.0060 * scl, 0.0036 * scl, 0.0000, 0.0),  # 0 rounded pommel tip
+        (0.025, 0.0125 * scl, 0.0070 * scl, 0.0000, 0.0),  # 1 pommel swell
+        (0.140, 0.0155 * scl, 0.0084 * scl, 0.0000, 0.0),  # 2 ergonomic oval handle belly
+        (0.320, 0.0142 * scl, 0.0078 * scl, 0.0000, 0.0),  # 3 mid handle
+        (0.450, 0.0118 * scl, 0.0068 * scl, 0.0002 * scl, 0.0),  # 4 pre-bolster taper
+        (0.485, 0.0128 * scl, 0.0074 * scl, 0.0004 * scl, 0.15),  # 5 forged bolster ridge!
+        (0.515, 0.0108 * scl, 0.0046 * scl, 0.0006 * scl, 0.55),  # 6 bolster-to-blade throat
+        (0.545, 0.0168 * scl, 0.0026 * scl, -0.0008 * scl, 1.0),  # 7 blade heel (widens toward -X edge)
+        (0.680, 0.0176 * scl, 0.0023 * scl, -0.0009 * scl, 1.0),  # 8 mid blade
+        (0.820, 0.0170 * scl, 0.0019 * scl, -0.0006 * scl, 1.0),  # 9 front blade
+        (0.910, 0.0145 * scl, 0.0015 * scl, 0.0006 * scl, 1.0),  # 10 French blade belly curve
+        (0.965, 0.0095 * scl, 0.0012 * scl, 0.0024 * scl, 1.0),  # 11 rounded tip shoulder
+        (1.000, 0.0038 * scl, 0.0009 * scl, 0.0042 * scl, 1.0),  # 12 smooth rounded tip
+    ]
+
+    bm_loc = bmesh.new()
+    uv_lay = bm_loc.loops.layers.uv.new("UVMap")
+    rings: list[list[bmesh.types.BMVert]] = []
+
+    # Lift entire knife by half-max-handle-thickness so resting bottom sits dead-flat at z = 0.0000!
+    z_center = 0.5 * 0.0084 * scl
+    for t_l, wx, tz, x_sh, b_blend in stations:
+        y_v = (t_l - 0.5) * L
+        hx = 0.5 * wx
+        hz = 0.5 * tz
+        rg = []
+        for k in range(ns):
+            a = math.tau * k / float(ns)  # a=0 is +X (spine), a=pi is -X (cutting edge!)
+            ca, sa = math.cos(a), math.sin(a)
+            # Oval handle profile
+            ox = hx * ca
+            oz = hz * sa
+            # Asymmetric forged wedge blade profile: blunt rounded spine at +X, keen 0.20*hz edge at -X!
+            edge_taper = 0.18 + 0.82 * (0.5 * (1.0 + ca))
+            bx = hx * ca
+            bz = hz * sa * edge_taper
+            px = x_sh + (1.0 - b_blend) * ox + b_blend * bx
+            pz = z_center + (1.0 - b_blend) * oz + b_blend * bz
+            rg.append(bm_loc.verts.new((px, y_v, max(0.0, pz))))
+        rings.append(rg)
+
+    for si in range(len(rings) - 1):
+        ra, rb = rings[si], rings[si + 1]
+        v0, v1 = si / float(len(rings) - 1), (si + 1) / float(len(rings) - 1)
+        for k in range(ns):
+            kn = (k + 1) % ns
+            f = bm_loc.faces.new((ra[k], rb[k], rb[kn], ra[kn]))
+            f.material_index = int(mat_idx)
+            f.smooth = True
+            u0, u1 = k / float(ns), (k + 1) / float(ns)
+            for lp, uvc in zip(f.loops, ((u0, v0), (u0, v1), (u1, v1), (u1, v0))):
+                lp[uv_lay].uv = uvc
+
+    # Pure-quad end caps on 12-vertex ring (5 quads each end)
+    for is_tip in (False, True):
+        rg = rings[-1] if is_tip else rings[0]
+        for k in range(ns // 2 - 1):
+            a0, a1 = k, k + 1
+            b0, b1 = ns - 1 - k, ns - 2 - k
+            quad = (rg[a0], rg[a1], rg[b1], rg[b0]) if is_tip else (rg[a1], rg[a0], rg[b0], rg[b1])
+            fc = bm_loc.faces.new(quad)
+            fc.material_index = int(mat_idx)
+            fc.smooth = True
+            for lp in fc.loops:
+                lp[uv_lay].uv = (0.5, 1.0 if is_tip else 0.0)
+
+    created = _v32_copy_local_tableware(bm, bm_loc, origin=origin, yaw_rad=yaw_rad, zone_name=zone_name, zone_meta=zone_meta)
+    bm_loc.free()
+    return created
+
+
+def add_crystal_wine_glass_bmesh(
+    bm_glass: bmesh.types.BMesh,
+    *,
+    center: tuple[float, float, float] = (0.0, 0.0, 0.0),
+    total_height: float = 0.225,
+    bowl_max_r: float = 0.043,
+    rim_r: float = 0.032,
+    foot_r: float = 0.038,
+    stem_r: float = 0.0042,
+    wall_thickness: float = 0.0014,
+    segs: int = 32,
+    mat_idx: int = 0,
+    zone_name: str = "tableware_wine_glass",
+    zone_meta: dict[int, str] | None = None,
+) -> list[bmesh.types.BMFace]:
+    """Build a thin double-walled fine crystal tulip wine glass in 100% pure quads (v3.2).
+
+    Enforces `segs >= 28` (default `32`, grounded base foot at `center[2]`, pole-free Coons center caps,
+    true hollow inner + outer crystal bowl surfaces with `1.4 mm` rounded rim).
+    """
+    from . import quadflow as vf_quadflow
+
+    ns = int(segs)
+    if ns < 28:
+        raise ValueError(
+            f"add_crystal_wine_glass_bmesh requires segs >= 28 for smooth crystal wine glasses (got {ns})"
+        )
+    if ns % 2 == 1:
+        ns += 1
+
+    H = max(0.12, float(total_height))
+    rf = max(0.022, float(foot_r))
+    rs = max(0.0028, float(stem_r))
+    rb = max(0.024, float(bowl_max_r))
+    rr = max(0.018, min(rb, float(rim_r)))
+    wt = max(0.0009, min(0.0035, float(wall_thickness)))
+
+    z_stem_bot = 0.020 * H
+    z_stem_top = 0.455 * H
+    z_bowl_bot = 0.495 * H
+    z_bowl_max = 0.675 * H
+
+    # 21-point thin double-walled crystal Bordeaux/tulip profile `(r, z)`
+    profile = [
+        (rf * 0.35, 0.0000),                           # 0 flat grounded foot bottom inner
+        (rf * 0.96, 0.0000),                           # 1 flat grounded foot bottom outer (z=0!)
+        (rf, 0.0018),                                  # 2 rounded foot edge
+        (rf * 0.96, 0.0034),                           # 3 foot top bevel
+        (rf * 0.48, 0.0068),                           # 4 conical foot arch
+        (rs * 1.95, z_stem_bot),                       # 5 foot-to-stem fillet
+        (rs * 1.12, z_stem_bot + 0.016 * H),           # 6 lower stem taper
+        (rs, 0.5 * (z_stem_bot + z_stem_top)),         # 7 slender drawn crystal stem mid
+        (rs * 1.15, z_stem_top - 0.014 * H),           # 8 upper stem flare
+        (rs * 2.40, z_stem_top + 0.012 * H),           # 9 stem-to-bowl fillet
+        (rb * 0.68, z_bowl_bot + 0.030 * H),           # 10 lower bowl sweep
+        (rb * 0.96, z_bowl_bot + 0.095 * H),           # 11 mid-lower tulip curve
+        (rb, z_bowl_max),                              # 12 maximum tulip belly
+        (rb * 0.92, z_bowl_max + 0.145 * H),           # 13 upper tulip inward taper
+        (rr, H - 0.0012),                              # 14 outer drinking lip
+        (rr - 0.5 * wt, H),                            # 15 rounded rim crest
+        (rr - wt, H - 0.0014),                         # 16 inner drinking lip
+        (rb * 0.92 - wt, z_bowl_max + 0.145 * H),      # 17 inner upper bowl
+        (rb - wt, z_bowl_max),                         # 18 inner belly
+        (rb * 0.64 - wt, z_bowl_bot + 0.042 * H),      # 19 inner lower bowl curve
+        (max(0.006, rs * 1.8), z_bowl_bot + 0.018 * H),  # 20 inner bowl floor ring for Coons cap
+    ]
+
+    bm_loc = bmesh.new()
+    uv_lay = bm_loc.loops.layers.uv.new("UVMap")
+    rings: list[list[bmesh.types.BMVert]] = []
+    for rv, zv in profile:
+        rg = []
+        for k in range(ns):
+            a = math.tau * k / float(ns)
+            rg.append(bm_loc.verts.new((rv * math.cos(a), rv * math.sin(a), zv)))
+        rings.append(rg)
+
+    for si in range(len(rings) - 1):
+        ra, rb_r = rings[si], rings[si + 1]
+        v0, v1 = si / float(len(rings) - 1), (si + 1) / float(len(rings) - 1)
+        for k in range(ns):
+            kn = (k + 1) % ns
+            f = bm_loc.faces.new((ra[k], ra[kn], rb_r[kn], rb_r[k]))
+            f.material_index = int(mat_idx)
+            f.smooth = True
+            u0, u1 = k / float(ns), (k + 1) / float(ns)
+            for lp, uvc in zip(f.loops, ((u0, v0), (u1, v0), (u1, v1), (u0, v1))):
+                lp[uv_lay].uv = uvc
+
+    cap_bot = vf_quadflow.cap_ring_coons_quad(bm_loc, rings[0], flip_winding=True, mat_idx=int(mat_idx), smooth=False)
+    cap_in = vf_quadflow.cap_ring_coons_quad(bm_loc, rings[-1], flip_winding=False, mat_idx=int(mat_idx), smooth=True)
+    for fc in cap_bot.get("faces", ()) + cap_in.get("faces", ()):
+        for lp in fc.loops:
+            lp[uv_lay].uv = (0.5 + float(lp.vert.co.x) / (2.2 * rb), 0.5 + float(lp.vert.co.y) / (2.2 * rb))
+
+    created = _v32_copy_local_tableware(bm_glass, bm_loc, origin=center, yaw_rad=0.0, zone_name=zone_name, zone_meta=zone_meta)
+    bm_loc.free()
+    return created
+
+
+def add_fine_dining_place_setting_bmesh(
+    bm_opaque: bmesh.types.BMesh,
+    bm_glass: bmesh.types.BMesh | None,
+    *,
+    table_center: tuple[float, float] | tuple[float, float, float],
+    seat_dir_xy: tuple[float, float],
+    table_top_z: float,
+    mat_porcelain: int = 0,
+    mat_linen: int = 1,
+    mat_cutlery: int = 2,
+    mat_glass: int = 0,
+    mat_accent_rim: int | None = None,
+    include_bread_plate: bool = True,
+    include_water_tumbler: bool = False,
+    plate_offset_m: float = 0.21,
+    segs_plate: int = 36,
+    segs_glass: int = 32,
+    zone_prefix: str = "place_setting",
+    zone_meta: dict[int, str] | None = None,
+) -> dict[str, Any]:
+    """Compose a complete European fine-dining place setting aligned to `seat_dir_xy` (v3.2).
+
+    Places grounded porcelain dinner plate, draped folded Belgian linen napkin in plate well,
+    4-tine stainless dinner fork on left, forged bolstered dinner knife on right (cutting edge facing
+    inward toward plate!), crystal tulip wine glass upper-right, and optional bread plate / tumbler.
+    """
+    tcx, tcy = float(table_center[0]), float(table_center[1])
+    zt = float(table_top_z)
+    sd = Vector((float(seat_dir_xy[0]), float(seat_dir_xy[1]), 0.0))
+    u_to_diner = sd.normalized() if sd.length > 1e-6 else Vector((0.0, -1.0, 0.0))
+    u_fwd = -u_to_diner  # Away from diner toward table center
+    u_right = Vector((u_fwd.y, -u_fwd.x, 0.0))  # Diner's right hand!
+    # Yaw aligns local +Y with u_fwd and local +X with u_right (so knife -X cutting edge faces plate!)
+    yaw_rad = math.atan2(float(u_fwd.y), float(u_fwd.x)) - 0.5 * math.pi
+
+    p_plate = Vector((tcx, tcy, zt)) + u_to_diner * float(plate_offset_m)
+    plate_h = 0.022
+    plate_well_z = 0.0072
+
+    opaque_faces: list[bmesh.types.BMFace] = []
+    glass_faces: list[bmesh.types.BMFace] = []
+
+    # 1. Glazed bone-china dinner plate
+    opaque_faces.extend(
+        add_porcelain_plate_bmesh(
+            bm_opaque,
+            center=(p_plate.x, p_plate.y, zt),
+            outer_radius=0.140,
+            well_radius=0.088,
+            height=plate_h,
+            segs=segs_plate,
+            mat_idx=mat_porcelain,
+            accent_rim_mat_idx=mat_accent_rim,
+            zone_name=f"{zone_prefix}_plate",
+            zone_meta=zone_meta,
+        )
+    )
+
+    # 2. Softly draped tri-fold Belgian linen napkin seated neatly inside plate well
+    opaque_faces.extend(
+        add_folded_linen_napkin_bmesh(
+            bm_opaque,
+            center=(p_plate.x, p_plate.y, zt + plate_well_z),
+            width=0.095,
+            length=0.180,
+            height=0.016,
+            fold_style="pocket_trifold",
+            yaw_rad=yaw_rad,
+            mat_idx=mat_linen,
+            zone_name=f"{zone_prefix}_napkin",
+            zone_meta=zone_meta,
+        )
+    )
+
+    # 3. Sculpted 4-tine dinner fork on diner's left (`-0.175 m`), tines pointing away from diner
+    p_fork = p_plate - u_right * 0.175 + u_fwd * 0.005
+    opaque_faces.extend(
+        add_sculpted_cutlery_fork_bmesh(
+            bm_opaque,
+            origin=(p_fork.x, p_fork.y, zt),
+            length=0.205,
+            yaw_rad=yaw_rad,
+            mat_idx=mat_cutlery,
+            zone_name=f"{zone_prefix}_fork",
+            zone_meta=zone_meta,
+        )
+    )
+
+    # 4. Sculpted bolstered dinner knife on diner's right (`+0.175 m`), cutting edge `-X` facing inward!
+    p_knife = p_plate + u_right * 0.175 + u_fwd * 0.008
+    opaque_faces.extend(
+        add_sculpted_cutlery_knife_bmesh(
+            bm_opaque,
+            origin=(p_knife.x, p_knife.y, zt),
+            length=0.228,
+            yaw_rad=yaw_rad,
+            mat_idx=mat_cutlery,
+            zone_name=f"{zone_prefix}_knife",
+            zone_meta=zone_meta,
+        )
+    )
+
+    # 5. Optional bread & butter plate upper-left
+    if include_bread_plate:
+        p_bread = p_plate - u_right * 0.185 + u_fwd * 0.148
+        opaque_faces.extend(
+            add_porcelain_plate_bmesh(
+                bm_opaque,
+                center=(p_bread.x, p_bread.y, zt),
+                outer_radius=0.078,
+                well_radius=0.048,
+                height=0.014,
+                foot_ring_radius=0.044,
+                segs=max(32, int(segs_plate)),
+                mat_idx=mat_porcelain,
+                accent_rim_mat_idx=mat_accent_rim,
+                zone_name=f"{zone_prefix}_bread_plate",
+                zone_meta=zone_meta,
+            )
+        )
+
+    # 6. Crystal tulip wine glass upper-right (+ optional water tumbler)
+    if bm_glass is not None:
+        p_wine = p_plate + u_right * 0.125 + u_fwd * 0.168
+        glass_faces.extend(
+            add_crystal_wine_glass_bmesh(
+                bm_glass,
+                center=(p_wine.x, p_wine.y, zt),
+                total_height=0.225,
+                segs=segs_glass,
+                mat_idx=mat_glass,
+                zone_name=f"{zone_prefix}_wine_glass",
+                zone_meta=zone_meta,
+            )
+        )
+        if include_water_tumbler:
+            p_tumb = p_plate + u_right * 0.205 + u_fwd * 0.125
+            glass_faces.extend(
+                add_crystal_wine_glass_bmesh(
+                    bm_glass,
+                    center=(p_tumb.x, p_tumb.y, zt),
+                    total_height=0.105,
+                    bowl_max_r=0.036,
+                    rim_r=0.035,
+                    foot_r=0.032,
+                    stem_r=0.028,
+                    segs=segs_glass,
+                    mat_idx=mat_glass,
+                    zone_name=f"{zone_prefix}_water_tumbler",
+                    zone_meta=zone_meta,
+                )
+            )
+
+    return {
+        "opaque_faces": opaque_faces,
+        "glass_faces": glass_faces,
+        "plate_center": (float(p_plate.x), float(p_plate.y), zt),
+        "yaw_rad": yaw_rad,
+    }
+
+
+# ---------------------------------------------------------------------------
+# v3.1 / v3.3 Commercial Retail, Hospitality Fixture & Smooth Prop Finalizer Re-Exports (`vflib.props.*`)
+# ---------------------------------------------------------------------------
+def finalize_prop_object(
+    ob,
+    *,
+    curved_organic: bool = False,
+    split_angle_deg: float | None = None,
+    weighted_normal_weight: int = 50,
+):
+    """Apply canonical Velum Forge v3.3 smooth rounded shading + `EDGE_SPLIT` -> `WEIGHTED_NORMAL` to any prop/furniture object."""
+    if bpy is None or ob is None or ob.type != "MESH":
+        return ob
+    from . import geo as vf_geo
+
+    ang = float(split_angle_deg) if split_angle_deg is not None else (45.0 if curved_organic else 35.0)
+    return vf_geo.apply_smooth_rounded_shading(
+        ob,
+        split_angle_deg=ang,
+        weighted_normal_weight=int(weighted_normal_weight),
+        weighted_normal_mode="FACE_AREA",
+        keep_sharp=False,
+        clear_sharp=True,
+    )
+
+
+if bpy is not None:
+    from ._quadflow.furniture_fixtures import (
+        add_acoustic_slat_panel,
+        add_beveled_signage_plaque,
+        add_curved_back_barstool_bmesh,
+        add_curved_reception_counter,
+        add_molded_shell_chair_bmesh,
+        add_recessed_display_bay,
+        add_sculpted_apparel_rack,
+        add_sculpted_display_pedestal,
+        build_beveled_signage_plaque,
+        spawn_recessed_display_bay,
+    )
+else:  # Pure-Python headless import outside Blender
+    add_acoustic_slat_panel = None  # type: ignore[assignment]
+    add_beveled_signage_plaque = None  # type: ignore[assignment]
+    add_curved_back_barstool_bmesh = None  # type: ignore[assignment]
+    add_curved_reception_counter = None  # type: ignore[assignment]
+    add_molded_shell_chair_bmesh = None  # type: ignore[assignment]
+    add_recessed_display_bay = None  # type: ignore[assignment]
+    add_sculpted_apparel_rack = None  # type: ignore[assignment]
+    add_sculpted_display_pedestal = None  # type: ignore[assignment]
+    build_beveled_signage_plaque = None  # type: ignore[assignment]
+    spawn_recessed_display_bay = None  # type: ignore[assignment]

@@ -64,6 +64,19 @@ class TestVelumForgeV12(unittest.TestCase):
             _make_sample_png(renders / "ref_comparison.png", (36, 72, 110), "Iter 1 Render")
             _make_sample_png(renders / "qa_contact_material.png", (42, 60, 88), "QA Material")
 
+            # Stage verified visual reference so v3.2 zero-ref gate allows 10.0/10 APPROVED
+            _make_sample_png(ad / "references" / "ref_01_hero.png", (36, 72, 110), "Ref Hero")
+            (ad / "asset_spec.json").write_text(
+                json.dumps(
+                    {
+                        "slug": "ocean_dr_800",
+                        "kind": "prop",
+                        "references": [{"path": str(ad / "references" / "ref_01_hero.png"), "view": "hero", "projection": "perspective"}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
             # Default is OFF (optional!), but target is always strictly locked at 10.0/10
             cfg0 = review.get_review_config(ad)
             self.assertFalse(cfg0["enabled"])
@@ -77,6 +90,7 @@ class TestVelumForgeV12(unittest.TestCase):
             self.assertTrue(cfg1["strict_ten"])
 
             # QA report WITH errors must cap an inflated score at 7.9/10!
+            _good_ref_audit = {"silhouette_iou": 0.96, "slice_10_width_err_pct": 2.1, "plumb_line_overhang_err_pct": 1.0}
             (renders / "qa_report.json").write_text(
                 json.dumps(
                     {
@@ -84,6 +98,8 @@ class TestVelumForgeV12(unittest.TestCase):
                         "total_tris": 48210,
                         "errors": ["floating/detached part in BreezeBlock_04", "z-fighting: Curb<->Sidewalk"],
                         "warnings": ["UV overlap 12% on Signage"],
+                        "ref_comparison_4panel": True,
+                        "reference_audit": _good_ref_audit,
                     }
                 ),
                 encoding="utf-8",
@@ -111,6 +127,8 @@ class TestVelumForgeV12(unittest.TestCase):
                         "total_tris": 51200,
                         "errors": ["floating/detached part in BreezeBlock_04 (6mm gap)"],
                         "warnings": [],
+                        "ref_comparison_4panel": True,
+                        "reference_audit": _good_ref_audit,
                     }
                 ),
                 encoding="utf-8",
@@ -137,7 +155,7 @@ class TestVelumForgeV12(unittest.TestCase):
             # Iteration 3: QA clean (0E/0W) + 9.3/10 must STILL iterate (never approve below 10.0/10!)
             _make_sample_png(renders / "ref_comparison.png", (28, 120, 96), "Iter 3 Render")
             (renders / "qa_report.json").write_text(
-                json.dumps({"pass": True, "total_tris": 54100, "errors": [], "warnings": []}),
+                json.dumps({"pass": True, "total_tris": 54100, "errors": [], "warnings": [], "ref_comparison_4panel": True, "reference_audit": _good_ref_audit}),
                 encoding="utf-8",
             )
             it3 = review.record_iteration_review(
@@ -1506,9 +1524,9 @@ class TestVelumForgeArchAuditAndCadHygiene(unittest.TestCase):
             self.assertIn(param, arg_names, msg=f"arch.add_plinth missing parameter {param!r}")
 
         # Verify integrity.py defines the Wave 3 audit gates & qa_check.py wires frame-audit + site-ground-audit
-        integ_path = REPO_ROOT / "engine" / "blender" / "vflib" / "integrity.py"
-        integ_tree = ast.parse(integ_path.read_text(encoding="utf-8"), filename=str(integ_path))
-        integ_funcs = {node.name for node in integ_tree.body if isinstance(node, ast.FunctionDef)}
+        from tests._source_helpers import parse_vflib_func_args
+
+        integ_funcs = set(parse_vflib_func_args(REPO_ROOT, "integrity"))
         for fn_name in (
             "audit_frame_integrity",
             "audit_site_ground_continuity",
@@ -1626,24 +1644,17 @@ class TestVelumForgeArchAuditAndCadHygiene(unittest.TestCase):
                 self.assertNotIn("margin=0.028", bsrc, msg=f"Generated {lbl} build script regressed to margin=0.028")
 
         # 4. integrity.py checks portal_frame/skylight/non_manifold, sill support, and Pass 3 site tears
-        integ_path = REPO_ROOT / "engine" / "blender" / "vflib" / "integrity.py"
-        integ_src = integ_path.read_text(encoding="utf-8")
-        integ_tree = ast.parse(integ_src, filename=str(integ_path))
-        integ_funcs = {
-            node.name: node
-            for node in integ_tree.body
-            if isinstance(node, ast.FunctionDef)
-        }
+        from tests._source_helpers import get_vflib_func_source
 
-        frame_src = ast.get_source_segment(integ_src, integ_funcs["audit_frame_integrity"]) or ""
+        frame_src = get_vflib_func_source(REPO_ROOT, "integrity", "audit_frame_integrity")
         for needle in ("portal_frame", "skylight", "non-manifold", "len(e.link_faces) != 2"):
             self.assertIn(needle, frame_src, msg=f"audit_frame_integrity missing {needle!r}")
 
-        win_src = ast.get_source_segment(integ_src, integ_funcs["audit_window_openings"]) or ""
+        win_src = get_vflib_func_source(REPO_ROOT, "integrity", "audit_window_openings")
         for needle in ("sill_support_bvh", "sill_casing", "sill ledge"):
             self.assertIn(needle, win_src, msg=f"audit_window_openings missing {needle!r}")
 
-        site_src = ast.get_source_segment(integ_src, integ_funcs["audit_site_ground_continuity"]) or ""
+        site_src = get_vflib_func_source(REPO_ROOT, "integrity", "audit_site_ground_continuity")
         for needle in ("Pass 3", "pavement_nm_viols", "non-manifold site pavement tear"):
             self.assertIn(needle, site_src, msg=f"audit_site_ground_continuity missing {needle!r}")
 
@@ -1762,7 +1773,9 @@ class TestVelumForgeArchAuditAndCadHygiene(unittest.TestCase):
 
         # vflib/quadflow.py primitives must default to None (active tier) rather than hardcoded 24/32/36,
         # add_parisian_bistro_chair must NOT inflate s_major by 1.25x, and add_revolved_ring must honor bevel_segments.
-        qf_src = (REPO_ROOT / "engine" / "blender" / "vflib" / "quadflow.py").read_text(encoding="utf-8")
+        from tests._source_helpers import read_vflib_source
+
+        qf_src = read_vflib_source(REPO_ROOT, "quadflow")
         for sym in (
             "def add_box(bm, center, size, mat_idx=0, rot_euler=None, *, bevel=0.0, bevel_segments=None):",
             "def add_cylinder(bm, p0, p1, r0, r1=None, segs=None,",
@@ -1776,7 +1789,7 @@ class TestVelumForgeArchAuditAndCadHygiene(unittest.TestCase):
         self.assertNotIn("s_hero * 1.25", qf_src, msg="add_parisian_bistro_chair must not inflate hero_segs by 1.25x")
 
         # integrity.py & qa_check.py enforce closed-360-deg circular loop upper bound `max_ring_segs`
-        integ_src = (REPO_ROOT / "engine" / "blender" / "vflib" / "integrity.py").read_text(encoding="utf-8")
+        integ_src = read_vflib_source(REPO_ROOT, "integrity")
         self.assertIn("max_ring_segs", integ_src)
         self.assertIn("over-segmented closed circular loop", integ_src)
         qa_chk_src = (REPO_ROOT / "engine" / "blender" / "qa_check.py").read_text(encoding="utf-8")
@@ -1784,9 +1797,9 @@ class TestVelumForgeArchAuditAndCadHygiene(unittest.TestCase):
 
         # Auto Bay builders must NEVER hardcode upward segment clamps (max(24/28/32/36, ...)) or bsegs = 6
         for rel in (
-            "examples/auto_bay_customs_miami/build_shop_and_showroom.py",
-            "examples/auto_bay_customs_miami/build_street_and_nature.py",
-            "examples/auto_bay_customs_miami/build_architecture.py",
+            "assets/auto_bay_customs_miami/build_shop_and_showroom.py",
+            "assets/auto_bay_customs_miami/build_street_and_nature.py",
+            "assets/auto_bay_customs_miami/build_architecture.py",
         ):
             bsrc = (REPO_ROOT / rel).read_text(encoding="utf-8")
             for forbidden in ("max(24,", "max(28,", "max(32,", "max(36,", "bsegs = 6 if"):
@@ -1855,7 +1868,9 @@ class TestVelumForgeArchAuditAndCadHygiene(unittest.TestCase):
         self.assertIn("def wall_subway_tile(", mats_src)
 
         # 3. Verify universal QA audits wired into integrity.py and qa_check.py
-        integ_src = (REPO_ROOT / "engine" / "blender" / "vflib" / "integrity.py").read_text(encoding="utf-8")
+        from tests._source_helpers import read_vflib_source
+
+        integ_src = read_vflib_source(REPO_ROOT, "integrity")
         qa_src = (REPO_ROOT / "engine" / "blender" / "qa_check.py").read_text(encoding="utf-8")
         for fn in ("audit_shader_mappings", "audit_interior_window_obstructions", "audit_prop_and_texture_quality"):
             self.assertIn(f"def {fn}(", integ_src)
@@ -1867,10 +1882,31 @@ class TestVelumForgeArchAuditAndCadHygiene(unittest.TestCase):
         self.assertIn("texture_fidelity", review.DEFAULT_RUBRIC_WEIGHTS)
         with tempfile.TemporaryDirectory() as td:
             ad = Path(td) / "wave5_store"
+            _make_sample_png(ad / "references" / "ref_01_hero.png", (44, 82, 74), "Wave5 Ref")
+            (ad / "asset_spec.json").write_text(
+                json.dumps(
+                    {
+                        "slug": "wave5_store",
+                        "kind": "prop",
+                        "references": [{"path": str(ad / "references" / "ref_01_hero.png"), "view": "hero", "projection": "perspective"}],
+                    }
+                ),
+                encoding="utf-8",
+            )
             iter1_dir = ad / "reviews" / "iter_01"
             _make_sample_png(iter1_dir / "qa_contact_material.png", (44, 82, 74), "Iter 1 Archived")
+            _make_sample_png(ad / "renders" / "ref_comparison.png", (44, 82, 74), "Ref Comparison")
             (iter1_dir / "qa_report.json").write_text(
-                json.dumps({"pass": True, "total_tris": 42000, "errors": [], "warnings": []}),
+                json.dumps(
+                    {
+                        "pass": True,
+                        "total_tris": 42000,
+                        "errors": [],
+                        "warnings": [],
+                        "ref_comparison_4panel": True,
+                        "reference_audit": {"silhouette_iou": 0.96, "slice_10_width_err_pct": 2.0, "plumb_line_overhang_err_pct": 1.0},
+                    }
+                ),
                 encoding="utf-8",
             )
             # Claiming 10.0 while prop_craft=7.5 MUST be capped at 9.5 & stay ITERATE!
@@ -1890,6 +1926,10 @@ class TestVelumForgeArchAuditAndCadHygiene(unittest.TestCase):
             self.assertTrue(Path(it1["primary_image"]).is_file())
 
             # Once ALL rubric subscores including prop_craft & texture_fidelity reach 10.0 -> APPROVED!
+            (ad / "renders" / "qa_report.json").write_text(
+                (iter1_dir / "qa_report.json").read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
             it2 = review.record_iteration_review(
                 ad,
                 honest_rating=10.0,
@@ -1945,7 +1985,9 @@ class TestVelumForgeArchAuditAndCadHygiene(unittest.TestCase):
         ):
             self.assertIn(fn, props_fns, msg=f"vflib/props.py missing Wave 6 function {fn!r}")
 
-        qf_src = (REPO_ROOT / "engine" / "blender" / "vflib" / "quadflow.py").read_text(encoding="utf-8")
+        from tests._source_helpers import read_vflib_source
+
+        qf_src = read_vflib_source(REPO_ROOT, "quadflow")
         self.assertIn("bm.faces.index_update()", qf_src)
 
         cad_src = (REPO_ROOT / "engine" / "cad" / "cad_bridge.py").read_text(encoding="utf-8")
@@ -1954,7 +1996,7 @@ class TestVelumForgeArchAuditAndCadHygiene(unittest.TestCase):
         bake_src = (REPO_ROOT / "engine" / "blender" / "vflib" / "bake.py").read_text(encoding="utf-8")
         self.assertIn("def prepare_mixed_graphic_atlas_uvs(", bake_src)
 
-        integ_src = (REPO_ROOT / "engine" / "blender" / "vflib" / "integrity.py").read_text(encoding="utf-8")
+        integ_src = read_vflib_source(REPO_ROOT, "integrity")
         qa_src = (REPO_ROOT / "engine" / "blender" / "qa_check.py").read_text(encoding="utf-8")
         for fn in ("audit_per_island_normals_and_uvs", "audit_plumbing_and_fixtures"):
             self.assertIn(f"def {fn}(", integ_src)
@@ -2050,9 +2092,21 @@ class TestVelumForgeArchAuditAndCadHygiene(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             ad = Path(td) / "wave6_bldg"
             ad.mkdir(parents=True, exist_ok=True)
-            (ad / "asset_spec.json").write_text(json.dumps({"slug": "wave6_bldg", "kind": "building"}), encoding="utf-8")
+            _make_sample_png(ad / "references" / "ref_01_facade.png", (60, 80, 90), "Wave6 Facade Ref")
+            (ad / "asset_spec.json").write_text(
+                json.dumps(
+                    {
+                        "slug": "wave6_bldg",
+                        "kind": "building",
+                        "references": [{"path": str(ad / "references" / "ref_01_facade.png"), "view": "street_view", "projection": "perspective"}],
+                    }
+                ),
+                encoding="utf-8",
+            )
             qa_dir = ad / "renders"
             qa_dir.mkdir(parents=True, exist_ok=True)
+            _make_sample_png(qa_dir / "ref_comparison.png", (60, 80, 90), "Ref Comparison")
+            _bldg_ref_audit = {"segmentation_mode": "outdoor_perspective", "brief_ratio_err_pct": 1.5}
             (qa_dir / "qa_report.json").write_text(
                 json.dumps(
                     {
@@ -2064,6 +2118,8 @@ class TestVelumForgeArchAuditAndCadHygiene(unittest.TestCase):
                             "plumbing-fixture-audit: Faucet without sink basin",
                         ],
                         "warnings": [],
+                        "ref_comparison_4panel": True,
+                        "reference_audit": _bldg_ref_audit,
                     }
                 ),
                 encoding="utf-8",
@@ -2081,7 +2137,7 @@ class TestVelumForgeArchAuditAndCadHygiene(unittest.TestCase):
 
             # Clean QA pass, but missing macro/audit sheet for a building -> capped <= 8.5!
             (qa_dir / "qa_report.json").write_text(
-                json.dumps({"pass": True, "total_tris": 120000, "errors": [], "warnings": []}),
+                json.dumps({"pass": True, "total_tris": 120000, "errors": [], "warnings": [], "ref_comparison_4panel": True, "reference_audit": _bldg_ref_audit}),
                 encoding="utf-8",
             )
             r_no_macro = review.record_iteration_review(
@@ -2095,8 +2151,9 @@ class TestVelumForgeArchAuditAndCadHygiene(unittest.TestCase):
             self.assertLessEqual(r_no_macro["honest_rating"], 8.5)
             self.assertEqual(r_no_macro["verdict"], "ITERATE")
 
-            # Add contact_sheet_arch_audit.png + prop_macro_count >= 1 -> genuine 10.0 APPROVED!
+            # Add contact_sheet_arch_audit.png + contact_sheet_seam_macros.png + prop_macro_count >= 1 -> genuine 10.0 APPROVED!
             _make_sample_png(qa_dir / "contact_sheet_arch_audit.png", (60, 80, 90), "Audit + Prop Macros")
+            _make_sample_png(qa_dir / "contact_sheet_seam_macros.png", (60, 80, 90), "Seam Macros")
             (qa_dir / "qa_report.json").write_text(
                 json.dumps(
                     {
@@ -2104,7 +2161,10 @@ class TestVelumForgeArchAuditAndCadHygiene(unittest.TestCase):
                         "total_tris": 120000,
                         "errors": [],
                         "warnings": [],
+                        "ref_comparison_4panel": True,
+                        "reference_audit": _bldg_ref_audit,
                         "arch_audit_sheet": str(qa_dir / "contact_sheet_arch_audit.png"),
+                        "seam_macros_sheet": str(qa_dir / "contact_sheet_seam_macros.png"),
                         "prop_macro_count": 4,
                     }
                 ),
@@ -2170,7 +2230,9 @@ class TestVelumForgeArchAuditAndCadHygiene(unittest.TestCase):
         self.assertIn('lg_ob["vf_parent_door_leaf"] = leaf_name', doors_src)
 
         # 3. vflib/integrity.py: handles separate window glass, leaf_glass, and fixture_glass cleanly
-        integ_src = (REPO_ROOT / "engine" / "blender" / "vflib" / "integrity.py").read_text(encoding="utf-8")
+        from tests._source_helpers import read_vflib_source
+
+        integ_src = read_vflib_source(REPO_ROOT, "integrity")
         for needle in ("leaf_glass", "vf_door_leaf_glass", "fixture_glass", "vf_parent_window"):
             self.assertIn(needle, integ_src, msg=f"integrity.py missing separate-glass handling for {needle!r}")
 
@@ -2211,9 +2273,11 @@ class TestVelumForgeArchAuditAndCadHygiene(unittest.TestCase):
         self.assertFalse(any(ord(ch) > 0xFFFF for ch in luau_src), msg="studio_setup.luau must not contain 4-byte emojis")
 
     def test_universal_glass_separation_single_mat_and_texel_density_contracts(self) -> None:
+        from tests._source_helpers import read_vflib_source
+
         arch_src = (REPO_ROOT / "engine" / "blender" / "vflib" / "arch.py").read_text(encoding="utf-8")
         bake_src = (REPO_ROOT / "engine" / "blender" / "vflib" / "bake.py").read_text(encoding="utf-8")
-        integ_src = (REPO_ROOT / "engine" / "blender" / "vflib" / "integrity.py").read_text(encoding="utf-8")
+        integ_src = read_vflib_source(REPO_ROOT, "integrity")
         qa_src = (REPO_ROOT / "engine" / "blender" / "qa_check.py").read_text(encoding="utf-8")
         gen_src = (REPO_ROOT / "velum_forge" / "generator.py").read_text(encoding="utf-8")
         scaf_src = (REPO_ROOT / "velum_forge" / "scaffold.py").read_text(encoding="utf-8")
@@ -2234,7 +2298,7 @@ class TestVelumForgeArchAuditAndCadHygiene(unittest.TestCase):
             self.assertIn("split_objects_by_material(meshes)", src, msg=f"{label} post-bake must enforce single-material outputs")
             self.assertIn("rebalance_atlas_groups_by_texel_density(", src, msg=f"{label} must rebalance overcrowded bake atlases")
 
-        abc_dir = REPO_ROOT / "examples" / "auto_bay_customs_miami"
+        abc_dir = REPO_ROOT / "assets" / "auto_bay_customs_miami"
         abc_arch = (abc_dir / "build_architecture.py").read_text(encoding="utf-8")
         abc_build = (abc_dir / "build_auto_bay_customs_miami.py").read_text(encoding="utf-8")
         abc_bake = (abc_dir / "bake_lod_variants.py").read_text(encoding="utf-8")

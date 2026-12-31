@@ -208,3 +208,50 @@ Backing mating static parts apart by `0.2–0.5 mm` to avoid raw `BVHTree.overla
 - **Fix:**
   1. Always snap mating vertices/edges/faces to **EXACT `0.0000 mm` coincidence** using shared datums or **`vflib.arch.snap_boundary_vertices_to_mesh_surface(bm, target_ob, ..., snap_axis="Y", lock_axes=("X", "Z"), min_normal_dot=0.5)`**. Passing `snap_axis` / `lock_axes` automatically strips orthogonal cap faces from the target BVH, intersects strictly along the snap line (exact ray-cast + analytic line-plane fallback on shared boundary edges like `Z = Z_FLOOR`), keeps locked datum axes bit-exact (`0.0000 mm` drift!), and restricts any optional `inset_embed` strictly along `snap_axis` (never lifting flat undersides or tilting vertical ends!). When coplanar resting bottoms meet (e.g. threshold + portal hood both at `Z = Z_FLOOR`), use `inset_embed = 0.0` to eliminate BOTH underside slope AND underside Z-fighting!
   2. `qa_check.py` and `retexture.audit_in_place_added_meshes` enforce **`seam-gap-audit`** (`vflib.integrity.audit_assembly_seam_gaps`: rejects unintended `0.08–15 mm` air gaps across ALL categories), **`datum-planarity-audit`** (`vflib.integrity.audit_datum_planarity_and_coplanar_seams`: rejects unintentionally sloped/warped flat resting bottoms `> 0.15 mm` or twisted bottom quads `> 0.08 mm`), and true 3D volumetric **`audit_pairwise_inter_object_clipping`** (`> 8 mm`) so exact `0.0000 mm` coplanar contact and minor `<= 4 mm` flush tuck PASS cleanly!
+
+---
+
+## 26. EEVEE Zone-ID Edge Aliasing (`ShaderNodeAttribute("vf_zone_id")` & `filter_size=0.01`)
+Rendering integer face attributes (`vf_zone_id` on `FACE`/`INT`, plus object IDs encoded in `G + 256*B`) through a `BLENDER_EEVEE` Emission shader with Blender's default `sc.render.filter_size = 1.5`, `dither_intensity > 0.0`, or multi-sample TAA blends neighboring integer zone/object IDs across silhouette and seam pixels — producing phantom zone IDs and corrupting `extract_region_masks_from_zone_map` and closed-loop PBR region masking.
+- **Fix:** Inside `vflib.ref_audit.render_model_zone_id_map`, **ALWAYS** set `sc.render.filter_size = 0.01`, `sc.render.dither_intensity = 0.0`, `sc.eevee.taa_render_samples = 1`, `sc.view_settings.view_transform = "Raw"`, `sc.view_settings.look = "None"`, and `sc.render.film_transparent = True`, encode `R = zone_id (0..255)`, `G = obj_id & 0xFF`, `B = (obj_id >> 8) & 0x7F` (up to `32,767` objects), and decode masks strictly on opaque pixels (`alpha == 255`), restoring every scene/material override inside `try...finally`.
+
+---
+
+## 27. Blender 5.3 `mat.use_nodes` Deprecation Guard
+In Blender 5.3+, `Material.use_nodes` is enabled by default and assigning `mat.use_nodes = True` unconditionally triggers deprecation warnings (scheduled for removal in upcoming releases).
+- **Fix:** Always guard material node-tree setup with `if getattr(mat, "node_tree", None) is None: mat.use_nodes = True` before reading `mat.node_tree` (enforced across `vflib.mats.apply_pbr_calibration`, `vflib.ref_audit`, and all v3.0 calibration/zone shaders).
+
+---
+
+## 28. `safe_bake_runner.py` Lazy GPU Probe Under `VELUM_FAST_GEOMETRY_ONLY=1`
+Eagerly invoking `prefs.addons["cycles"].preferences.get_devices()` at `safe_bake_runner.py` startup adds ~1.5 s of CUDA/OPTIX driver probe latency even on geometry-only Workbench/EEVEE runs (`vforge verify-ref --fast`), where Cycles never renders.
+- **Fix:** When `VELUM_FAST_GEOMETRY_ONLY=1` is set (by `vforge verify-ref --fast`), `safe_bake_runner.py` defers `bake.enable_cycles_gpu()` into `_enforce_hardware_safe_cycles()` so it fires lazily ONLY if a scene switches to `sc.render.engine == "CYCLES"`. This eliminates the ~1.5 s startup tax on fast Workbench/EEVEE verification passes while keeping Cycles 100% GPU-only locked (`d.use = (d.type == dev_type)`, GPU denoiser, `FIXED <= 8` threads, `512px` tiles, sequential `gpu_bake.lock`).
+
+---
+
+## 29. Double-Sided Thin Architectural Glass `ShaderNodeFresnel` Backface TIR Pitch-Black Grazing Mirror
+Using `ShaderNodeFresnel` to mix `Transparent BSDF` and `Glossy BSDF` on double-sided thin architectural glass slabs (stair balustrades, bar sneeze shields, speedgate glass wings, panoramic dome glazing) causes Blender 5.x Cycles to evaluate **`1 / IOR`** on exiting backfaces — hitting Total Internal Reflection (`Fac = 1.0`, pitch-black opaque mirror!) from grazing interior viewing angles.
+- **Fix:** Never drive thin-slab architectural glass reflection with `ShaderNodeFresnel`. Use **`vflib.mats.build_architectural_glass_material(...)`**, which drives `MixShader(Transparent BSDF, Glossy BSDF)` with front/back-symmetric **`ShaderNodeLayerWeight` (`Facing`, `Blend=blend`)** strictly clamped via `ShaderNodeMath(MAXIMUM, min_reflect)` -> `ShaderNodeMath(MINIMUM, max_reflect)` plus **`ShaderNodeLightPath -> Is Shadow Ray`** bypass so exterior sunlight streams through windows cleanly and thin glass remains crystal-clear from every straight-on and grazing angle.
+
+---
+
+## 30. `wire_substance_pbr_material` Dict-Key Aliases & `strict=True` Guard + `isolate_collection_for_render` Backup-Overlay Fix
+Two silent hazards occur when authoring or retexturing assets inside large multi-collection source `.blend` files (e.g. `Project Americas10.blend`):
+1. Passing `ColorMap`/`MetalnessMap`/`RoughnessMap`/`NormalMap`/`Height` (or lowercase `color`/`albedo`/`metalness`) into `vflib.retexture.wire_substance_pbr_material` previously ignored non-`BaseColor`/`Metallic` keys silently and left a flat white `0.8` Principled BSDF!
+2. Rendering headless Cycles verification stills in a multi-collection project where hidden/excluded backup collections (e.g. `BerlinTowerBk/Tower.002`) sit at the same world origin causes backup meshes with `hide_render=False` to ghost right over the newly built geometry!
+- **Fix:**
+  1. `vflib.retexture.wire_substance_pbr_material(..., strict=True)` now resolves all canonical dict-key aliases case-insensitively (`BaseColor`/`ColorMap`/`color`/`albedo`, `Metallic`/`MetalnessMap`/`metalness`, `Roughness`/`RoughnessMap`/`roughness`, `Normal`/`NormalMap`/`normal`, `Displacement`/`Height`/`HeightMap`/`displacement`) and raises a clear `ValueError` listing unrecognized/missing keys whenever `tex_paths` is non-empty and `0` image sockets were linked.
+  2. Always wrap headless verification renders inside **`with vflib.retexture.isolate_collection_for_render(target_col_or_name, scene=sc):`** so ONLY the target collection chain (and its descendants) renders while sibling/backup collections have `hide_render=True` temporarily, restoring 100% of every collection's original `exclude`/`hide_viewport`/`hide_render` flags on exit without mutating saved `.blend` visibility.
+
+---
+
+## 31. Blender 5.3 Smooth Rounded Shading (`EDGE_SPLIT -> WEIGHTED_NORMAL`), `export_apply=True`, QA Split-Edge Trap & Shattered Curved UV Tangents (v3.3)
+Empirically verified on Blender 5.3.1: four subtle pitfalls create faceted hard edges, broken flat-cap normals, false QA topology errors, and checkerboard leather/upholstery faceting:
+1. **Stamping `sharp_edge` (`e.smooth = False` / `set_sharp_from_angle`)** bakes destructive hard creases into curved furniture, upholstery, props, and beveled hard-surface assets — AND reversing the modifier stack (`WEIGHTED_NORMAL -> EDGE_SPLIT`) destroys flat-plane normals (`2.6 deg -> 45.4 deg` error on beveled caps!).
+2. **Modifiers live on `Object`, NOT `Mesh` datablocks** — linked instances (`ob_dup = bpy.data.objects.new(name, proto.data)`) silently lose `EDGE_SPLIT` + `WEIGHTED_NORMAL` unless explicitly copied via `vflib.geo.copy_shading_modifiers(proto, inst)`.
+3. **GLB/FBX Export & Topological QA Traps:** Exporting non-skinned meshes with `export_apply=False` strips `EDGE_SPLIT` + `WEIGHTED_NORMAL` normals (`47.2 deg` shading drift on roundtrip!). Conversely, evaluating a live `EDGE_SPLIT` modifier inside `bmesh.from_object(ob, dg)` splits edges into fake `boundary_edges`, `duplicate_verts`, and fragmented islands!
+4. **Shattered Per-Face UV Seams on Curved Surfaces (`> 35%` smooth curved edges):** Assigning independent per-face box/planar UVs on curved leather/upholstery/wood (e.g. chair backs) rotates MikkTSpace tangents across every quad — turning any 2K NormalMap into faceted checkerboard shading even with 100% smooth vertex normals!
+- **Fix:**
+  1. Always finalize props, furniture, fixtures, weapons, and hard-surface parts with **`vflib.geo.apply_smooth_rounded_shading(ob, split_angle_deg=35.0, weighted_normal_weight=50, keep_sharp=False)`** (`45.0 deg` for curved upholstery/organic bevels): strips ALL `sharp_edge` marks, sets all polygons `Shade Smooth`, and appends **`VF_EdgeSplit` (`use_edge_angle=True, use_edge_sharp=False`) FIRST**, then **`VF_WeightedNormal` (`mode='FACE_AREA', weight=50, keep_sharp=False`) SECOND**.
+  2. Propagate modifiers to linked instances via `vflib.geo.copy_shading_modifiers(src, dst)` (automatic in `quadflow.spawn_instance`). `vflib.export.export_animated_glb` defaults `export_apply=True` on non-skinned meshes (`False` on Armature-skinned meshes), while `qa_check._mesh_world` and `_integrity._common._world_bmesh` bypass/mute shading-only modifiers (`EDGE_SPLIT`, `WEIGHTED_NORMAL`) during topological manifold checks.
+  3. Unwrap curved upholstery, wood shells, and cylindrical props with continuous cylindrical/parametric UVs (`<= 35%` internal UV-seam edges across smooth curved edges) and pass **`shading-modifier-hygiene-audit`** + **`first-try-craft-realism-audit`**.

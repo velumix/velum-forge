@@ -11,7 +11,7 @@ Verifies:
 4. Universal zero-byte (`st_size == 0`) bake & export corruption guard in
    `vflib/bake.py` (`_atomic_copy_fsync`) and `vflib/integrity.py`
    (`audit_export_file_sizes` + `audit_post_export_roundtrip`).
-5. `examples/auto_bay_customs_miami/bake_lod_variants.py` never wires `Emission Color`
+5. `assets/auto_bay_customs_miami/bake_lod_variants.py` never wires `Emission Color`
    on baked Roblox PBR materials (non-bulb atlas variants).
 """
 from __future__ import annotations
@@ -89,12 +89,12 @@ class _MockTextObj:
 class TestV25P1EngineCliParity(unittest.TestCase):
     def test_cli_qa_parses_and_forwards_siblings_flag(self) -> None:
         parser = cli.build_parser()
-        args = parser.parse_args(["qa", "examples/cmp9_smg", "--fast", "--siblings"])
+        args = parser.parse_args(["qa", "assets/cmp9_smg", "--fast", "--siblings"])
         self.assertEqual(args.cmd, "qa")
         self.assertTrue(args.fast)
         self.assertTrue(args.siblings)
 
-        args_default = parser.parse_args(["qa", "examples/cmp9_smg"])
+        args_default = parser.parse_args(["qa", "assets/cmp9_smg"])
         self.assertFalse(args_default.siblings)
 
         # Verify forwarding on both Windows (`-Siblings`) and non-Windows (`--siblings`)
@@ -168,14 +168,34 @@ class TestV25P1EngineCliParity(unittest.TestCase):
                     elif isinstance(tgt, ast.Name) and tgt.id == "__all__":
                         all_val = ast.literal_eval(node.value)
 
-        self.assertEqual(version_val, "2.5.0")
+        self.assertIsInstance(version_val, str)
+        ver_tuple = tuple(int(p) for p in version_val.split("."))
+        self.assertGreaterEqual(ver_tuple, (2, 5, 0))
+
+        # Verify vflib.__version__ == velum_forge.__version__ parity (pure-AST, zero bpy)
+        pkg_init_path = REPO_ROOT / "velum_forge" / "__init__.py"
+        pkg_tree = ast.parse(pkg_init_path.read_text(encoding="utf-8"), filename=str(pkg_init_path))
+        pkg_version_val = None
+        for node in pkg_tree.body:
+            if isinstance(node, ast.Assign):
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name) and tgt.id == "__version__":
+                        pkg_version_val = ast.literal_eval(node.value)
+        self.assertEqual(version_val, pkg_version_val)
+
         self.assertIsInstance(all_val, list)
         self.assertIn("ref_audit", all_val)
         self.assertIn("ugc", all_val)
+        self.assertIn("pbr_patterns", all_val)
+        self.assertIn("uv", all_val)
         self.assertIn("ref_audit", imported_names)
         self.assertIn("ugc", imported_names)
+        self.assertIn("pbr_patterns", imported_names)
+        self.assertIn("uv", imported_names)
         self.assertTrue((init_path.parent / "ref_audit.py").is_file())
         self.assertTrue((init_path.parent / "ugc.py").is_file())
+        self.assertTrue((init_path.parent / "pbr_patterns.py").is_file())
+        self.assertTrue((init_path.parent / "uv.py").is_file())
 
     def test_retexture_space_word_default_and_spacing_audit(self) -> None:
         sig = inspect.signature(retexture_mod.create_roblox_safe_3d_text_rows)
@@ -283,7 +303,7 @@ class TestV25P1EngineCliParity(unittest.TestCase):
             self.assertTrue(rt["glb"].get("zero_byte_corrupt"))
 
     def test_auto_bay_baked_pbr_has_no_emission_color_linkage(self) -> None:
-        bake_script = REPO_ROOT / "examples" / "auto_bay_customs_miami" / "bake_lod_variants.py"
+        bake_script = REPO_ROOT / "assets" / "auto_bay_customs_miami" / "bake_lod_variants.py"
         src = bake_script.read_text(encoding="utf-8")
         compile(src, str(bake_script), "exec")
         self.assertNotIn("emit_g = 0.10", src)

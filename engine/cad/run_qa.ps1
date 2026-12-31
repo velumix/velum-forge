@@ -3,7 +3,7 @@
 Velum Forge 1-command visual & geometric 10-view QA gate (CAD scripts, Blender scripts, .blend, GLB/FBX/OBJ/STL/STEP).
 
 .EXAMPLE
-.\engine\cad\run_qa.ps1 -Asset examples\mahi_mahi\build_mahi_mahi.py -Profile roblox -ForwardAxis "+Y"
+.\engine\cad\run_qa.ps1 -Asset assets\mahi_mahi\build_mahi_mahi.py -Profile roblox -ForwardAxis "+Y"
 .\engine\cad\run_qa.ps1 -Asset engine\cad\templates\cad_part_template.py -Profile render
 #>
 [CmdletBinding()]
@@ -209,6 +209,7 @@ $ManifestJson = Join-Path $OutDir "render_manifest.json"
 $OutMaterial = Join-Path $OutDir "contact_sheet_material.png"
 $OutDiagnostic = Join-Path $OutDir "contact_sheet_diagnostic.png"
 $OutTopology = Join-Path $OutDir "contact_sheet_topology.png"
+$OutSeamMacros = Join-Path $OutDir "contact_sheet_seam_macros.png"
 $OutArchAudit = Join-Path $OutDir "contact_sheet_arch_audit.png"
 $OutUgcAudit = Join-Path $OutDir "contact_sheet_ugc_audit.png"
 $OutSurfaceAudit = Join-Path $OutDir "contact_sheet_surface_audit.png"
@@ -249,6 +250,10 @@ if (Test-Path -LiteralPath $AssetParentDir) {
     if (Test-Path -LiteralPath $OutMaterial) { Copy-Item -LiteralPath $OutMaterial -Destination (Join-Path $AssetRendersDir "qa_contact_material.png") -Force -ErrorAction SilentlyContinue }
     if (Test-Path -LiteralPath $OutDiagnostic) { Copy-Item -LiteralPath $OutDiagnostic -Destination (Join-Path $AssetRendersDir "qa_contact_diagnostic.png") -Force -ErrorAction SilentlyContinue }
     if (Test-Path -LiteralPath $OutTopology) { Copy-Item -LiteralPath $OutTopology -Destination (Join-Path $AssetRendersDir "qa_contact_topology.png") -Force -ErrorAction SilentlyContinue }
+    if (Test-Path -LiteralPath $OutSeamMacros) {
+        Copy-Item -LiteralPath $OutSeamMacros -Destination (Join-Path $AssetRendersDir "qa_contact_seam_macros.png") -Force -ErrorAction SilentlyContinue
+        Copy-Item -LiteralPath $OutSeamMacros -Destination (Join-Path $AssetRendersDir "contact_sheet_seam_macros.png") -Force -ErrorAction SilentlyContinue
+    }
     if (Test-Path -LiteralPath $OutArchAudit) { Copy-Item -LiteralPath $OutArchAudit -Destination (Join-Path $AssetRendersDir "contact_sheet_arch_audit.png") -Force -ErrorAction SilentlyContinue }
     if (Test-Path -LiteralPath $OutUgcAudit) { Copy-Item -LiteralPath $OutUgcAudit -Destination (Join-Path $AssetRendersDir "contact_sheet_ugc_audit.png") -Force -ErrorAction SilentlyContinue }
     if (Test-Path -LiteralPath $OutSurfaceAudit) { Copy-Item -LiteralPath $OutSurfaceAudit -Destination (Join-Path $AssetRendersDir "contact_sheet_surface_audit.png") -Force -ErrorAction SilentlyContinue }
